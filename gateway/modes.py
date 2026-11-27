@@ -100,6 +100,9 @@ LTX25_EXTRA_KEYS = {
 H3IMAGE_EXTRA_KEYS = {
     # "native" = 最低 4MP で生成して縮小(モデル推奨)、"requested" = 要求サイズで生成(高速)
     "generation_area",
+    # ref2i だけ: 参照画像を別の向きから描き直す(none / front / left / right / side / back / high / low)。
+    # 英語の指示はバックエンドが足す(backends/minimax-h3-image/app/angles.py)。id の検査もバックエンドに任せる
+    "angle",
 }
 H3IMAGE_STEPS = (2, 3, 6)
 
@@ -415,10 +418,16 @@ def build_h3image_request(mode: str, params: dict[str, Any], extra: dict[str, An
     _check_params(params)
     _check_extra("h3image", extra)
     notes: list[str] = []
+    angle = str(extra.get("angle") or "none").strip() or "none"
+    if mode == "t2i" and angle != "none":
+        raise ModeError("extra.angle は ref2i(h3image)だけで使えます")
     prompt = params.get("prompt")
-    if not prompt or not str(prompt).strip():
-        raise ModeError("params.prompt は必須です")
-    body: dict[str, Any] = {"mode": H3IMAGE_MODE_TABLE[mode], "prompt": str(prompt)}
+    if (not prompt or not str(prompt).strip()) and angle == "none":
+        raise ModeError("params.prompt は必須です(ref2i で extra.angle を指定したときだけ空でよい)")
+    body: dict[str, Any] = {"mode": H3IMAGE_MODE_TABLE[mode],
+                            "prompt": str(prompt) if prompt and str(prompt).strip() else ""}
+    if angle != "none":
+        body["angle"] = angle
     for key in ("width", "height", "seed"):
         if params.get(key) is not None:
             body[key] = int(params[key])

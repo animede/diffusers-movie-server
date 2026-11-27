@@ -205,7 +205,8 @@ h3 に 2GPU分担プリセット `48gb-dual`(GPU0=transformer、GPU1=text_encode
 - 統一 mode: `t2i`、`ref2i`(画像アセット 1〜16 件、プロンプトで `<Picture 1>` … と参照)。
   `params`: prompt / width / height / seed / steps(2|3|6)。negative_prompt / guidance_scale /
   seconds / num_frames / fps は無視(notes に記録)。`extra`: `generation_area`("native" = 最低 4MP
-  キャンバス、"requested" = 要求サイズ・既定)。
+  キャンバス、"requested" = 要求サイズ・既定)、`angle`(ref2i だけ。参照画像を別の向きから描き直す:
+  none / front / left / right / side / back / high / low。指定すると `params.prompt` は空でよい)。
 - パススルー `/h3image/*`、成果物 `/h3image/outputs/...`。プロンプト強化は上記 `/api/v1/prompt/enhance` 参照。
 - VRAM: GPU0 常駐 ~19GB・peak ~21GB、TE は 2 枚目 GPU(cuda:1)があればそちらに ~17GB。
 

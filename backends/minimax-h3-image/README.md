@@ -43,18 +43,25 @@
 | POST | `/api/interrupt` | `{job_id?}` 中断 |
 | POST | `/api/admin/unload` | VRAM 解放・プロセス温存(実行中は 409)。次の生成で遅延再ロード |
 | POST | `/api/admin/load` | `{steps?}` 明示ロード |
+| GET | `/api/angles` | `edit` のアングル一覧 `{angles: [{id, ja, en}], default: "none"}`。UI の「アングル」 |
 
 ```json
 {"mode": "t2i" | "edit", "prompt": "...", "width": 2048, "height": 2048, "seed": 42,
  "steps": 2 | 3 | 6, "generation_area": "native" | "requested",
- "conditions": [{"asset_id": "..."}]}
+ "conditions": [{"asset_id": "..."}],
+ "angle": "none" | "front" | "left" | "right" | "side" | "back" | "high" | "low"}
 ```
 - `edit` はプロンプト中で `<Picture 1>`, `<Picture 2>` … と参照する(配布元の流儀)。
 - `generation_area`: `native` = モデル推奨の最低 4MP キャンバスで生成して縮小(1024² でも 2048² と同じ時間)、
   `requested` = 要求サイズで生成(既定、1024² が 2〜3 倍速い)。
 - `steps` をリクエストで変えると transformer を差し替える(キャッシュ読込 ~12s)。
+- `angle`(`edit` だけ、既定 `none`)は参照画像を別の向きから描き直す(正面 / 斜め・左向き / 斜め・右向き / 真横 / 後ろ姿 /
+  見下ろし / 見上げ)。生成のときにアングルの英語の指示と「被写体・場所を保つ」文をプロンプトの後ろに足すので、`prompt` は
+  空でよい(履歴の `request.prompt` は入力したまま)。左右は絵から見た向き、見上げは全身の絵になる。文は `app/angles.py`
+  (単独版 minimax-h3-image-server・YUZU Creator Studio と同じ)。
 
-統一 API(gateway)からは `backend: "h3image"`、`mode: "t2i" | "ref2i"`、`params.steps`、`extra.generation_area`。
+統一 API(gateway)からは `backend: "h3image"`、`mode: "t2i" | "ref2i"`、`params.steps`、`extra.generation_area`、
+`extra.angle`(ref2i だけ)。
 
 ## 環境変数(H3IMG_*)
 
