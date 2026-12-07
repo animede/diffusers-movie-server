@@ -2479,6 +2479,15 @@ class _SolDecodeVAE:
         return u8.cpu().numpy()
 
 
+# ---------------------------------------------------------------------------
+# sigma_grid(2026-12-06 probe): リクエスト単位で「評価する目盛り」を指定する。値はずらし(shift)前の
+# ノイズ量 (0,1] の降順リスト(終端 0 は含めない)。各スケジューラーが自分の shift(映像 12 / 音声 3 /
+# turbo 切替後の値)で写像し、`set_timesteps(sigmas=...)` に渡す。評価回数 = len(grid)。
+# 背景: diffusers 版 H3 の `num_inference_steps=N` は「終端 0 を含む目盛り N 個 = 評価 N-1 回」で、
+# 目盛りは linspace(1,0,N) の等分。8 step 蒸留 LoRA の学習時の目盛り(評価 8 回 = linspace(1,0,9))から
+# 評価回数を減らすと、学習時とは違う点で評価することになる。その影響を切り分けるための口。
+# スレッドローカル(app 側がリクエストのスレッドで設定・解除する)。
+# ---------------------------------------------------------------------------
 _FRAME0_TL = threading.local()
 # 先頭・末尾固定の符号化結果(CPU テンソル、数 MB)。キーは種別・キャンバス・画素の md5。古いものから捨てる。
 _PIN_LATENT_CACHE: "collections.OrderedDict" = __import__("collections").OrderedDict()
@@ -2650,6 +2659,43 @@ def _restore_frame0_pin(state) -> None:
 
 
 
+_SIGMA_GRID_TL = threading.local()
+
+
+def set_request_sigma_grid(grid):
+    """grid: None か "1,0.5,0.125" 形式の文字列 / float のリスト。"""
+    if grid is None or (isinstance(grid, str) and not grid.strip()):
+        _SIGMA_GRID_TL.grid = None
+        return
+    vals = [float(x) for x in (grid.split(",") if isinstance(grid, str) else grid)]
+    if not vals or any(not (0.0 < v <= 1.0) for v in vals) or any(b >= a for a, b in zip(vals, vals[1:])):
+        raise ValueError(f"sigma_grid は (0,1] の厳密な降順で指定してください: {grid!r}")
+    _SIGMA_GRID_TL.grid = vals
+
+
+def _install_sigma_grid_hook():
+    from diffusers import MiniMaxH3Scheduler
+
+    if getattr(MiniMaxH3Scheduler, "_sigma_grid_hooked", False):
+        return
+    orig = MiniMaxH3Scheduler.set_timesteps
+
+    def set_timesteps(self, num_inference_steps=None, device=None, sigmas=None):
+        grid = getattr(_SIGMA_GRID_TL, "grid", None)
+        if grid is not None and sigmas is None:
+            g = torch.tensor(list(grid) + [0.0], dtype=torch.float32)
+            sh = float(self._shift)
+            mapped = sh * g / (1 + (sh - 1) * g)
+            logger.info("sigma_grid override: shift=%.2f grid=%s -> sigmas=%s", sh, grid,
+                        [round(float(x), 4) for x in mapped])
+            return orig(self, device=device, sigmas=mapped)
+        return orig(self, num_inference_steps, device, sigmas)
+
+    MiniMaxH3Scheduler.set_timesteps = set_timesteps
+    MiniMaxH3Scheduler._sigma_grid_hooked = True
+
+
+_install_sigma_grid_hook()
 _install_last_pin_hook()
 
 
@@ -10727,8 +10773,12 @@ class MiniMaxH3Runner:
 
         def timed_loop_step(components, bstate, i, t):
             interrupt_controller.check()
+            if H3_TIMELINE:  # probe: ステップ単位の GPU 時間を正確に取る(計測時のみ同期)
+                torch.cuda.synchronize(DEVICE)
             ts = time.time()
             result = orig_loop_step(components, bstate, i=i, t=t)
+            if H3_TIMELINE:
+                torch.cuda.synchronize(DEVICE)
             step_times.append(time.time() - ts)
             if instant["effective_cache"] == "fbc":
                 cache_skips[0] += self._fbc_last_step_was_skip_ref()
@@ -10748,6 +10798,9 @@ class MiniMaxH3Runner:
             _, state = denoise_step(pipe, state)
         denoise_time = time.time() - t_denoise
         _tl("denoise_end(cpu)")
+        if H3_TIMELINE:  # probe: denoise の GPU 遅れと after_denoise の GPU 時間を分けて見る(計測時のみ同期)
+            torch.cuda.synchronize(DEVICE)
+            _tl("denoise_end(gpu)")
 
         # PR #14355 note: unpatchify is a separate step now (`MiniMaxH3AfterDenoiseStep`,
         # decoders.py) -- see `generate()`'s matching comment for the full contract. Has to
@@ -10775,6 +10828,9 @@ class MiniMaxH3Runner:
         after_denoise_step = MiniMaxH3AfterDenoiseStep()
         _, state = after_denoise_step(pipe, state)
         _tl("after_denoise_step")
+        if H3_TIMELINE:
+            torch.cuda.synchronize(DEVICE)
+            _tl("after_denoise_step(gpu)")
 
         # --- decode (shared MiniMaxH3VideoDecodeStep/MiniMaxH3AudioDecodeStep -- no
         # ref2va-specific decode step exists; `MiniMaxH3AfterDenoiseStep` just above
@@ -10960,6 +11016,7 @@ class MiniMaxH3Runner:
             "denoise_time_s": round(denoise_time, 2),
             "decode_time_s": round(decode_time, 2),
             "avg_step_time_s": round(sum(step_times) / len(step_times), 3) if step_times else None,
+            "step_times_s": [round(x, 3) for x in step_times],
             "peak_vram_gb": round(peak_vram, 2),
             "ram": ram_gb(),
             "audio_rms": rms,

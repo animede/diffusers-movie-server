@@ -10,6 +10,7 @@ diffusers-server (port 8601) とは完全に独立したワークスペース。
 import core.hubenv  # noqa: F401  huggingface_hub を import する前に Windows の symlink 設定を整える
 import io
 import logging
+import os
 import re
 import tempfile
 import threading
@@ -28,6 +29,10 @@ import core.gallery as gallery
 # 自体は別名で持つ (`resolve_num_inference_steps()` が H3_TURBO_LORA をモジュール属性
 # として読むために必要)。
 import core.runner as runner_mod
+import torch
+
+_NSYS_CAPTURE_NTH = int(os.environ.get("H3_NSYS_CAPTURE_NTH", "0") or 0)
+_NSYS_REQ_COUNT = 0
 import core.settings as settings
 from core.local_llm import local_llm
 from core.llm import (
@@ -749,6 +754,7 @@ def api_ref2va(
     frames: int = Form(22),
     reference_image_short_edge: Optional[int] = Form(None),
     vocal_lock: Optional[bool] = Form(None),
+    sigma_grid: Optional[str] = Form(None),
     first_frame: Optional[UploadFile] = File(None),
     last_frame: Optional[UploadFile] = File(None),
     video_vf: Optional[str] = Form(None),
@@ -876,6 +882,15 @@ def api_ref2va(
             _generation_lock.release()
 
         try:
+            runner_mod.set_request_sigma_grid(sigma_grid)
+            # H3_NSYS_CAPTURE_NTH=N(2026-12-07 計測用): N 回目の ref2va だけ cudaProfilerStart/Stop で囲み、
+            # `nsys profile -c cudaProfilerApi` の記録区間にする(ウォームアップのコンパイルを除くため)。
+            global _NSYS_REQ_COUNT
+            _NSYS_REQ_COUNT += 1
+            _nsys_capture = _NSYS_CAPTURE_NTH > 0 and _NSYS_REQ_COUNT == _NSYS_CAPTURE_NTH
+            if _nsys_capture:
+                torch.cuda.synchronize()
+                torch.cuda.profiler.start()
             # first_frame(2026-12-07 実験): 先頭コマを指定画像に固定(runner.set_request_first_frame 参照)。
             runner_mod.set_request_first_frame(
                 Image.open(io.BytesIO(first_frame_bytes)) if first_frame_bytes else None,
@@ -901,6 +916,10 @@ def api_ref2va(
                 vocal_lock=vocal_lock,
                 on_denoise_done=_release_gen_lock if runner.decode_overlap_active() else None,
             )
+            if _nsys_capture:
+                torch.cuda.synchronize()
+                torch.cuda.profiler.stop()
+            runner_mod.set_request_sigma_grid(None)  # 同じワーカースレッドの後続(他モード)へ持ち越さない
             runner_mod.set_request_first_frame(None)
             runner_mod.set_request_video_vf(None)
             result["job_id"] = job_id
