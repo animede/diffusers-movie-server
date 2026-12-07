@@ -83,6 +83,11 @@ H3_EXTRA_KEYS = {
     # H3_VOCAL_LOCK 環境変数の値を使う。/api/ref2va のみ対応、ref2va_batch/ref2i_batch
     # は未対応 -- backends/minimax-h3/app.py 参照)。
     "vocal_lock",
+    # ref2va の先頭コマ固定(2026-12-07): asset_ids のうちこの番号の画像を参照ではなく `first_frame` として
+    # 送る(backends/minimax-h3 の runner.set_request_first_frame 参照)。ref2v のみ。
+    "first_frame_index",
+    "last_frame_index",  # 同じく末尾コマ固定(`last_frame` として送る)
+    "video_vf",  # 書き出し時の映像フィルタ(hqdn3d / atadenoise のみ、2026-12-07)
 }
 LTX25_EXTRA_KEYS = {
     "upscale", "upscale_method", "temporal_upscale", "decoder",
@@ -206,7 +211,13 @@ def build_h3_request(mode: str, params: dict[str, Any], extra: dict[str, Any],
         data["seed"] = int(params["seed"])
 
     # extra 素通し
+    first_frame_index = extra.get("first_frame_index")
+    last_frame_index = extra.get("last_frame_index")
+    if (first_frame_index is not None or last_frame_index is not None) and mode != "ref2v":
+        raise ModeError("extra.first_frame_index / last_frame_index は ref2v でのみ使えます")
     for key, value in extra.items():
+        if key in ("first_frame_index", "last_frame_index"):
+            continue
         if key == "frames" and mode not in ("t2i", "ref2i"):
             raise ModeError("extra.frames は t2i / ref2i でのみ使えます")
         if key == "upscale" and mode != "t2v":
@@ -244,8 +255,16 @@ def build_h3_request(mode: str, params: dict[str, Any], extra: dict[str, Any],
     elif mode in ("ref2v", "ref2i"):
         if not assets:
             raise ModeError(f"{mode}(h3)は参照アセットが1件以上必要です")
-        for asset in assets:
-            files.append(("references", _file_tuple(asset)))
+        for index, asset in enumerate(assets):
+            pinned = [(name, idx) for name, idx in (("first_frame", first_frame_index), ("last_frame", last_frame_index))
+                      if idx is not None and index == int(idx)]
+            if pinned:
+                if asset["kind"] != "image":
+                    raise ModeError("extra.first_frame_index / last_frame_index は画像アセットを指してください")
+                for name, _ in pinned:
+                    files.append((name, _file_tuple(asset)))
+            else:
+                files.append(("references", _file_tuple(asset)))
         if mode == "ref2i":
             data["still"] = 1
 

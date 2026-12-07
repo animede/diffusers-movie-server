@@ -426,6 +426,104 @@ H3_PRESETS = {
         vram_hint="peak 25.6GB(空き28GiB以上・32GB級可)/ 単機 1GPU / speech 13.7s・"
                   "待機 15.4s(320×448)/ ホストRAM ~42GiB(pinned 計 ~32GiB)",
     ),
+    # 2026-12-06: RTX PRO 5000 48GB 単機のリアルタイム構成(GPU1 不使用)。ref2va-only-32gb を土台に、
+    #   NVFP4 transformer(QKV のみ W4A8)+ ブロック compile + LoRA 融合 + 埋め込みキャッシュ + Sol-H3-VAE 高速エンジン
+    #   (GPU 上 uint8、潜在 52 固定長詰め、起動時プリウォーム)。r-n-v 実測(development-notes 15.19):
+    #   352×640・7.29s クリップ・3 steps で cadence 7.20s(0.99 倍)、320×576 相当で 5.85s。peak ~40GB。
+    #   H3_SOL_PREWARM はプロファイル h3-portrait-352x640(定常 52x40x22、先頭 320×576 = 52x36x20)向け。
+    #   steps は r-n-v の UI で 3 にする(4 だと denoise +1.3s)。待機は silent_ref2va(base 不使用)が前提。
+    "realtime-ref2va-sol-48gb": Preset(
+        name="realtime-ref2va-sol-48gb",
+        env={
+            "H3_LOWVRAM": "1",
+            "H3_TE_PRUNE": "1",
+            "H3_VIDEO_VAE_FP16": "1",
+            "H3_TRANSFORMER_QUANT": "ck-w4a8",
+            "H3_BASE_PINNED": "1",
+            "H3_PRUNED": "1",
+            "H3_PRUNED_QUANT": "ck-nvfp4",
+            "H3_NVFP4_KEEP_W4A8_LAYERS": "attn.to_q,attn.to_k,attn.to_v",
+            "H3_BLOCK_COMPILE": "1",
+            "H3_LORA_FUSE": "2",
+            "H3_PROMPT_EMBEDS_CACHE": "1",
+            "H3_REF_PINNED": "1",
+            "H3_FL2VA_KEEP_TE": "1",
+            "H3_KEEP_REF2VA": "1",
+            "H3_KEEP_REF2VA_VAE": "1",
+            "H3_REF_LATENT_CACHE": "1",
+            "H3_DECODE_STREAM": "1",
+            "H3_DECODE_VAE": "sol",
+            "H3_SOL_ENGINE": "fast",
+            "H3_SOL_UINT8": "1",
+            "H3_SOL_PAD_T": "52",
+            "H3_SOL_MAX_ENGINES": "2",
+            "H3_SOL_PREWARM": "52x40x22,52x36x20",
+            "H3_VAE_PINNED": "1",
+            "H3_TE_DIET": "1",
+            "H3_VAE_SPLIT": "1",
+            "H3_REF_PREFIX_CACHE_SINGLE": "1",
+            "H3_REF_PREFIX_PARK": "1",
+            "H3_TE_STREAM": "1",
+        },
+        description="RTX PRO 5000 48GB 単機リアルタイム(2026-12-06): NVFP4(QKV は W4A8)+ compile + LoRA 融合 + "
+                    "埋め込みキャッシュ + Sol-H3-VAE 高速エンジン。352×640・3 steps で cadence 7.20s(0.99 倍)。"
+                    "gpus=\"0\"、待機は silent_ref2va、steps 3 推奨。",
+        vram_hint="peak ~40GB(48GB 級単機)/ 352×640 cadence 7.2s・320×576 相当 5.9s(3 steps)/ ホスト RAM ~42GiB",
+    ),
+    "realtime-ref2va-lx4-48gb": Preset(
+        name="realtime-ref2va-lx4-48gb",
+        env={
+            "H3_LOWVRAM": "1",
+            "H3_TE_PRUNE": "1",
+            "H3_VIDEO_VAE_FP16": "1",
+            "H3_TRANSFORMER_QUANT": "ck-w4a8",
+            # 2026-12-06: ホスト RAM 94GB 機で OOM(backend 共有メモリ 66.9GB)。待機専用モデルの pinned 退避をやめる
+            # (待機 1 本ごとに ck キャッシュから再ロード ~8.5s、会話の速さには影響しない)。
+            "H3_BASE_PINNED": "0",
+            "H3_PRUNED": "1",
+            "H3_PRUNED_QUANT": "ck-nvfp4",
+            "H3_NVFP4_KEEP_W4A8_LAYERS": "attn.to_q,attn.to_k,attn.to_v",
+            "H3_BLOCK_COMPILE": "1",
+            "H3_LORA_FUSE": "2",
+            "H3_PROMPT_EMBEDS_CACHE": "1",
+            "H3_REF_PINNED": "1",
+            "H3_FL2VA_KEEP_TE": "1",
+            "H3_KEEP_REF2VA": "1",
+            "H3_KEEP_REF2VA_VAE": "1",
+            "H3_REF_LATENT_CACHE": "1",
+            "H3_DECODE_STREAM": "1",
+            "H3_DECODE_VAE": "sol",
+            "H3_SOL_ENGINE": "fast",
+            "H3_SOL_UINT8": "1",
+            "H3_SOL_PAD_T": "52",
+            "H3_SOL_MAX_ENGINES": "2",
+            "H3_SOL_PREWARM": "52x40x22,52x36x20",
+            "H3_SOL_REF_OFFLOAD": "1",  # prewarm 後に Sol fp32 本体を CPU へ(-6.5GB、速度・出力は不変。2026-12-06)
+            "H3_VAE_PINNED": "0",  # 同上(-5.4GiB)
+            "H3_TE_DIET": "1",
+            "H3_VAE_SPLIT": "1",
+            "H3_REF_PREFIX_CACHE_SINGLE": "1",
+            "H3_REF_PREFIX_PARK": "1",
+            "H3_TE_STREAM": "1",
+            # 2026-12-06 画質対策(development-notes 15.20): 発話は 4 step 用に蒸留された ref2v LoRA を強度 0.8
+            # (metadata の scale 0.0625 x 0.8)で使う。r-n-v は steps=3(= 評価 2 回)で投げる。8 step 用を
+            # 2 回評価で回すより顔のちらつきが 16 → 13 に下がり、止まりかけも減る。顔へ寄る傾向は r-n-v 側の
+            # 参照余白(H3_REFERENCE_MARGIN=0.85)と「参照の背景・服装を保つ」プロンプトで打ち消す。
+            "H3_TURBO_LORA_FILE": "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors",
+            "H3_TURBO_LORA_SCALE": "0.05",
+            # 待機(fl2va = base)は fl2v 専用 4 step LoRA(shift 6 自動切替)。これが無いと上の ref2v 用が base にも
+            # 転用される。
+            "H3_TURBO_LORA_FILE_BASE": "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+            # 拡大表示でのブロックノイズ対策(GPU 時間は不変)。
+            "H3_VIDEO_CRF": "16",
+            # 2026-12-07: mp4 書き出し 0.47s(medium)が最初の応答に乗るので速い preset に(15.42)。
+            "H3_VIDEO_X264_PRESET": "veryfast",
+        },
+        description="realtime-ref2va-sol-48gb + 4 step 用 ref2v LoRA(強度 0.8)・fl2v 待機 LoRA・CRF 16(2026-12-06 画質対策): NVFP4(QKV は W4A8)+ compile + LoRA 融合 + "
+                    "埋め込みキャッシュ + Sol-H3-VAE 高速エンジン。352×640・3 steps で cadence 7.20s(0.99 倍)。"
+                    "gpus=\"0\"、待機は silent_ref2va、steps 3 推奨。",
+        vram_hint="peak ~40GB(48GB 級単機)/ 352×640 cadence 7.2s・320×576 相当 5.9s(3 steps)/ ホスト RAM ~42GiB",
+    ),
     "ref2va-only-24gb": Preset(
         name="ref2va-only-24gb",
         # ref2va 単独モードの単機 24GB 級(4090 等)版(2026-10-08)。-32gb 版との差分は
@@ -499,6 +597,19 @@ H3_PRESETS = {
         vram_hint="peak ~11.4GB",
     ),
 }
+
+# 2026-12-07: RTX 5090(32GB)向け。lx4-48gb から Sol 実行体を 1 形(352×640 の固定長 52)に絞る(-4.4GB、
+# r-n-v 側は H3_STARTUP_LOWRES=0 で最初のチャンクも 352×640)。待機は silent_ref2va(固定付き)前提で base
+# transformer を使わない(fl2va 待機を使うと base の入れ替えでピーク 41GB 台になる)。development-notes 15.38。
+H3_PRESETS["realtime-ref2va-lx4-32gb"] = Preset(
+    name="realtime-ref2va-lx4-32gb",
+    env={**H3_PRESETS["realtime-ref2va-lx4-48gb"].env,
+         "H3_SOL_MAX_ENGINES": "1",
+         "H3_SOL_PREWARM": "52x40x22"},
+    description="realtime-ref2va-lx4-48gb の 32GB 版: Sol 実行体を 352×640・固定長 52 の 1 形に絞る。"
+                "r-n-v は H3_STARTUP_LOWRES=0(最初のチャンクも 352×640)、待機は silent_ref2va(H3_IDLE_PIN=1)。",
+    vram_hint="ref2va 単独で peak ~29GB 見込み(5090 32GB)。fl2va 待機は使わないこと",
+)
 
 H3 = BackendDef(
     name="h3",
