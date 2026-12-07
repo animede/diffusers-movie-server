@@ -103,6 +103,8 @@ There are two loading strategies, selected by the `H3_TE_QUANT` env var:
 from __future__ import annotations
 
 import gc
+import collections
+import copy
 import hashlib
 import io
 import itertools
@@ -2996,6 +2998,83 @@ def _single_ref_prefix_cache_key(
         raw = pv.view(torch.uint8).numpy()
     h.update(raw.tobytes())
     return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# H3_PROMPT_EMBEDS_CACHE (2026-12-06, 既定 1): ref2va の「参照画像 + プロンプト文字列」が前回と同一なら
+# TE をまったく走らせず prompt_embeds / text_token_tags を再利用する。ref-prefix cache は参照の KV だけを
+# 使い回し、プロンプト本文の継続 forward(0.9〜1.0s)は毎回払っていた。会話アプリはターン内でプロンプトが
+# 同一(発話テキストを含めない運用)なので、2 本目以降の TE がゼロになる。音声は TE に入らないため
+# キーに含めない(音声だけ違う連投でヒットするのが狙い)。キーは参照画像の画素・参照の種類と順序・
+# プロンプト・device/dtype・TE オブジェクト id から作る(TE の再ロード/差替えで自然に失効)。
+# 動画参照があるときは使わない(prefix cache と同じ理由)。保持は LRU 4 件(1 件 ~42MB)。
+# ---------------------------------------------------------------------------
+H3_PROMPT_EMBEDS_CACHE = os.environ.get("H3_PROMPT_EMBEDS_CACHE", "1").strip() == "1"
+_PROMPT_EMBEDS_CACHE_MAX = 4
+_prompt_embeds_cache: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
+
+
+def _prompt_embeds_cache_key(prompt: str, normalized_references, te_obj, device, dtype) -> str | None:
+    if not H3_PROMPT_EMBEDS_CACHE or te_obj is None:
+        return None
+    from diffusers.modular_pipelines.minimax_h3.references import (
+        MiniMaxH3AudioReference,
+        MiniMaxH3ImageReference,
+    )
+
+    h = hashlib.sha256()
+    h.update(prompt.encode("utf-8"))
+    h.update(b"|")
+    n_image = 0
+    for ref in normalized_references or []:
+        if isinstance(ref, MiniMaxH3ImageReference):
+            n_image += 1
+            img = ref.image
+            if isinstance(img, torch.Tensor):
+                arr = img.detach().to("cpu").contiguous()
+                h.update(b"T" + str(arr.dtype).encode() + np.asarray(arr.shape, dtype=np.int64).tobytes())
+                h.update(arr.view(torch.uint8).numpy().tobytes() if arr.dtype == torch.bfloat16 else arr.numpy().tobytes())
+            else:
+                arr = np.ascontiguousarray(np.asarray(img))
+                h.update(b"N" + str(arr.dtype).encode() + np.asarray(arr.shape, dtype=np.int64).tobytes())
+                h.update(arr.tobytes())
+        elif isinstance(ref, MiniMaxH3AudioReference):
+            h.update(b"A")  # ラベルだけがプレフィックスに入る(波形は TE に無関係)
+        else:
+            return None  # 動画参照など: prefix cache と同様に対象外
+    if n_image == 0:
+        return None
+    h.update(f"|{device}|{dtype}|{id(te_obj)}|{H3_TE_PROJ}".encode())
+    return h.hexdigest()
+
+
+def _prompt_embeds_cache_get(key: str | None):
+    if key is None:
+        return None
+    hit = _prompt_embeds_cache.get(key)
+    if hit is None:
+        return None
+    _prompt_embeds_cache.move_to_end(key)
+    pe, tags = hit
+    return pe.clone(), (tags.clone() if isinstance(tags, torch.Tensor) else copy.deepcopy(tags))
+
+
+def _prompt_embeds_cache_put(key: str | None, prompt_embeds, text_token_tags) -> None:
+    if key is None:
+        return
+    _prompt_embeds_cache[key] = (
+        prompt_embeds.detach().clone(),
+        text_token_tags.detach().clone() if isinstance(text_token_tags, torch.Tensor) else copy.deepcopy(text_token_tags),
+    )
+    _prompt_embeds_cache.move_to_end(key)
+    while len(_prompt_embeds_cache) > _PROMPT_EMBEDS_CACHE_MAX:
+        _prompt_embeds_cache.popitem(last=False)
+
+
+def _clear_prompt_embeds_cache(reason: str) -> None:
+    if _prompt_embeds_cache:
+        logger.info("prompt_embeds cache cleared (%d entries): %s", len(_prompt_embeds_cache), reason)
+        _prompt_embeds_cache.clear()
 
 
 def _encode_ref2va_prompt_prefix_cached(
@@ -7523,6 +7602,7 @@ class MiniMaxH3Runner:
         # `_free_text_encoder` は TE 外部常駐 (`H3_TE_DEVICE`) では早期 return するので、
         # そちらの構成でも確実に捨てるためここでも呼ぶ (既定 OFF なら no-op)。
         _clear_single_ref_prefix_cache("unload_all")
+        _clear_prompt_embeds_cache("unload_all")
         self._free_vaes()
         self._active_variant = None
         logger.info("unload_all: done in %.1fs. gpu=%s ram=%s", time.time() - t0, gpu_mem_gb(), ram_gb())
@@ -10054,25 +10134,39 @@ class MiniMaxH3Runner:
         # --- text encode (references' vision blocks + prompt; still has TE on GPU) ---
         if progress:
             progress.update(phase="encoding", message="プロンプト+参照をエンコード中...")
-        with self._te_attached(), torch.no_grad():
-            encoded = None
-            if H3_REF_PREFIX_CACHE_SINGLE:
-                # 参照が同一 (画像参照のみ、音声/プロンプトは違ってよい) ならプレフィックスの
-                # KV キャッシュを前回リクエストから使い回す。使えない構成 (動画参照あり等)
-                # なら `None` が返り、下の従来経路へそのまま落ちる。
-                encoded = _encode_ref2va_prompt_prefix_cached(
-                    pipe, prompt, state.get("normalized_references"),
-                    device=self._encode_device, dtype=torch.bfloat16,
-                )
-            if encoded is None:
-                encoded = _encode_ref2va_prompt(
-                    pipe, prompt, state.get("normalized_references"),
-                    device=self._encode_device, dtype=torch.bfloat16,
-                )
-            prompt_embeds, text_token_tags = encoded
-        _pt.mark("text_encode(prefix_cache_or_direct)")  # whichever of the two _encode_ref2va_prompt* ran, as one unit -- see its own internal H3_PHASE_TIMING breakdown (gather_vision_features/build_presentation/conditioner_forward) for the split inside this
-        prompt_embeds, text_token_tags = self._to_compute_device(prompt_embeds, text_token_tags)
-        _pt.mark("to_compute_device")
+        # H3_PROMPT_EMBEDS_CACHE: 参照画像 + プロンプトが前回と同一なら TE を一切走らせない
+        # (`_te_attached` の窓にも入らない)。キーは TE オブジェクト id を含むので再ロードで失効する。
+        pe_key = _prompt_embeds_cache_key(
+            prompt, state.get("normalized_references"),
+            self._te_module if self._te_external else pipe.text_encoder,
+            self._encode_device, torch.bfloat16,
+        )
+        cached = _prompt_embeds_cache_get(pe_key)
+        if cached is not None:
+            prompt_embeds, text_token_tags = cached
+            logger.info("prompt_embeds cache HIT (key=%s): TE skipped", pe_key[:12])
+            _pt.mark("text_encode(prompt_embeds_cache_hit)")
+        else:
+            with self._te_attached(), torch.no_grad():
+                encoded = None
+                if H3_REF_PREFIX_CACHE_SINGLE:
+                    # 参照が同一 (画像参照のみ、音声/プロンプトは違ってよい) ならプレフィックスの
+                    # KV キャッシュを前回リクエストから使い回す。使えない構成 (動画参照あり等)
+                    # なら `None` が返り、下の従来経路へそのまま落ちる。
+                    encoded = _encode_ref2va_prompt_prefix_cached(
+                        pipe, prompt, state.get("normalized_references"),
+                        device=self._encode_device, dtype=torch.bfloat16,
+                    )
+                if encoded is None:
+                    encoded = _encode_ref2va_prompt(
+                        pipe, prompt, state.get("normalized_references"),
+                        device=self._encode_device, dtype=torch.bfloat16,
+                    )
+                prompt_embeds, text_token_tags = encoded
+            _pt.mark("text_encode(prefix_cache_or_direct)")  # whichever of the two _encode_ref2va_prompt* ran, as one unit -- see its own internal H3_PHASE_TIMING breakdown (gather_vision_features/build_presentation/conditioner_forward) for the split inside this
+            prompt_embeds, text_token_tags = self._to_compute_device(prompt_embeds, text_token_tags)
+            _pt.mark("to_compute_device")
+            _prompt_embeds_cache_put(pe_key, prompt_embeds, text_token_tags)
         state.set("prompt_embeds", prompt_embeds)
         state.set("text_token_tags", text_token_tags)
         # フェーズ境界での中断チェック(encoding): プロンプト+参照のテキストエンコードが
