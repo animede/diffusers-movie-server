@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -230,6 +231,24 @@ PRUNED_QUANT_SPECS: dict[str, PrunedQuantSpec] = {
         cache_name="transformer_ref_pruned_ck_w4a8",
         state_filename="pruned_ck_w4a8_state.pt",
         meta_quant_config="comfy-kitchen asym_w4a8_int8 (bits=4, group16, codebook, convrot256)",
+        config_factory=None,
+        kitchen=True,
+    ),
+    # comfy-kitchen の NVFP4(Blackwell sm_120 の cuBLASLt FP4 GEMM、2026-12-06 プローブ)。
+    # 重み: block16 の e4m3 スケール + per-tensor fp32、活性: 毎回 per-tensor amax で動的量子化
+    # (行を 16 の倍数へ pad)。H3 実形状(M=13801)のマイクロベンチで W4A8 比 1.7〜1.9 倍。
+    # 誤差は W4A8 より大きいので、`H3_NVFP4_KEEP_W4A8_BLOCKS`(例 "30-49")で指定した
+    # ブロックは W4A8 のまま残す混成にできる(キャッシュ名・meta は keep 指定を含む)。
+    "ck-nvfp4": PrunedQuantSpec(
+        name="ck-nvfp4",
+        convrot=False,
+        cache_name="transformer_ref_pruned_ck_nvfp4",
+        state_filename="pruned_ck_nvfp4_state.pt",
+        meta_quant_config=(
+            "comfy-kitchen nvfp4 (block16 e4m3, per-tensor fp32, dynamic act) "
+            f"+ w4a8 keep_blocks={os.environ.get('H3_NVFP4_KEEP_W4A8_BLOCKS', '').strip() or 'none'}"
+            f" keep_layers={os.environ.get('H3_NVFP4_KEEP_W4A8_LAYERS', '').strip() or 'none'}"
+        ),
         config_factory=None,
         kitchen=True,
     ),
@@ -420,6 +439,7 @@ class CKW4A8Linear(torch.nn.Linear):
         del w
         return new
 
+    @torch._dynamo.disable  # 2026-12-06: ck の cuda バックエンドは __dlpack__ 経由で dynamo が追えない(H3_BLOCK_COMPILE=1 で起動不能)。compile 無効時は no-op。
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         import comfy_kitchen as ck
 
@@ -432,6 +452,113 @@ class CKW4A8Linear(torch.nn.Linear):
             out_dtype=x.dtype,
         )
         return y.reshape(*shape[:-1], y.shape[-1])
+
+
+def nvfp4_keep_w4a8_blocks() -> set[int]:
+    """`H3_NVFP4_KEEP_W4A8_BLOCKS`("30-49" / "30,31,45" / 空)を transformer_blocks の
+    インデックス集合へ。ck-nvfp4 のとき、ここに含まれるブロックの 6 層は W4A8 のまま残す。"""
+    raw = os.environ.get("H3_NVFP4_KEEP_W4A8_BLOCKS", "").strip()
+    keep: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            keep.update(range(int(a), int(b) + 1))
+        else:
+            keep.add(int(part))
+    return keep
+
+
+def _block_index(name: str) -> int | None:
+    parts = name.split(".")
+    if len(parts) >= 2 and parts[0] == "transformer_blocks" and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+class CKNVFP4Linear(torch.nn.Linear):
+    """comfy-kitchen NVFP4 の推論専用 Linear(2026-12-06)。`CKW4A8Linear` と同じ流儀:
+    nn.Linear を継承し `weight` を除去、量子化物はバッファ(shape は in/out から決まるので
+    meta シェル -> `load_state_dict(assign=True)` が通る)。
+
+    - wq  : uint8 [N, K/2](FP4 e2m1 を 2 個/byte)
+    - wbs : float8_e4m3fn [N, K/16](block16 スケール)
+    - ws  : float32 スカラー(per-tensor スケール = amax / (6*448))
+    活性は forward ごとに per-tensor amax で `ck.quantize_nvfp4(pad_16x=True)` し、
+    `ck.scaled_mm_nvfp4` の出力を元の行数へ切り詰める。
+    """
+
+    BLOCK = 16
+    FP4_MAX = 6.0
+    E4M3_MAX = 448.0
+
+    def __init__(self, in_features: int, out_features: int, bias: bool):
+        super().__init__(in_features, out_features, bias=False, device="meta")
+        del self._parameters["weight"]
+        if bias:
+            self.bias = torch.nn.Parameter(
+                torch.empty(out_features, dtype=torch.bfloat16, device="meta"), requires_grad=False
+            )
+        self.register_buffer("wq", torch.empty(out_features, in_features // 2, dtype=torch.uint8, device="meta"))
+        self.register_buffer("wbs", torch.empty(out_features, in_features // self.BLOCK,
+                                                dtype=torch.float8_e4m3fn, device="meta"))
+        self.register_buffer("ws", torch.empty((), dtype=torch.float32, device="meta"))
+
+    @classmethod
+    def _tensor_scale(cls, t: torch.Tensor) -> torch.Tensor:
+        amax = t.detach().abs().amax().float()
+        return (amax / (cls.FP4_MAX * cls.E4M3_MAX)).clamp_min(1e-12).reshape(())
+
+    @classmethod
+    def from_linear(cls, module: torch.nn.Linear, device) -> "CKNVFP4Linear":
+        import comfy_kitchen as ck
+
+        w = module.weight.data.to(device)
+        ws = cls._tensor_scale(w)
+        wq, wbs = ck.quantize_nvfp4(w, ws)
+        new = cls(module.in_features, module.out_features, module.bias is not None)
+        new.wq = wq.to("cpu")
+        new.wbs = wbs.to("cpu")
+        new.ws = ws.to("cpu")
+        if module.bias is not None:
+            new.bias = torch.nn.Parameter(
+                module.bias.data.detach().to("cpu", torch.bfloat16), requires_grad=False
+            )
+        del w
+        return new
+
+    @torch._dynamo.disable  # ck の cuda バックエンド(dlpack)は Dynamo が追えない(CKW4A8Linear と同じ)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        import comfy_kitchen as ck
+
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        xs = self._tensor_scale(x2)
+        xq, xbs = ck.quantize_nvfp4(x2, xs, pad_16x=True)
+        y = ck.scaled_mm_nvfp4(xq, self.wq, xs, self.ws, xbs, self.wbs, bias=self.bias, out_dtype=x.dtype)
+        if y.shape[0] != x2.shape[0]:
+            y = y[: x2.shape[0]]
+        return y.reshape(*shape[:-1], y.shape[-1])
+
+
+def nvfp4_keep_w4a8_layers() -> list[str]:
+    """`H3_NVFP4_KEEP_W4A8_LAYERS`(層名の部分文字列をカンマ区切り、例 "attn.to_q,attn.to_k,attn.to_v")。
+    ck-nvfp4 のとき、名前にこれを含む層は全ブロックで W4A8 のまま残す。"""
+    raw = os.environ.get("H3_NVFP4_KEEP_W4A8_LAYERS", "").strip()
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def _kitchen_cls_for(name: str, spec) -> type:
+    """spec と層名から、使う kitchen Linear クラスを決める(ck-nvfp4 は keep ブロック/keep 層だけ W4A8)。"""
+    if spec is not None and spec.name == "ck-nvfp4":
+        idx = _block_index(name)
+        if any(sub in name for sub in nvfp4_keep_w4a8_layers()):
+            return CKW4A8Linear
+        if idx is None or idx not in nvfp4_keep_w4a8_blocks():
+            return CKNVFP4Linear
+    return CKW4A8Linear
 
 
 def _set_module_by_path(root: torch.nn.Module, path: str, value: torch.nn.Module) -> None:
@@ -455,27 +582,33 @@ def kitchen_linear_names(model, exclude_substrings) -> list[str]:
     ]
 
 
-def quantize_kitchen_names(model, names: list[str], device) -> None:
-    """名前リストで指定した Linear 群を CKW4A8Linear へ置換する(層単位 GPU 量子化)。"""
+def quantize_kitchen_names(model, names: list[str], device, spec=None) -> None:
+    """名前リストで指定した Linear 群を CKW4A8Linear(ck-nvfp4 では CKNVFP4Linear、keep
+    ブロックは W4A8)へ置換する(層単位 GPU 量子化)。"""
     lookup = dict(model.named_modules())
+    counts: dict[str, int] = {}
     for name in names:
         module = lookup[name]
         if type(module) is not torch.nn.Linear:
             raise RuntimeError(f"{name} は既に置換済みです({type(module).__name__})")
-        _set_module_by_path(model, name, CKW4A8Linear.from_linear(module, device))
+        cls = _kitchen_cls_for(name, spec)
+        counts[cls.__name__] = counts.get(cls.__name__, 0) + 1
+        _set_module_by_path(model, name, cls.from_linear(module, device))
+    logger.info("kitchen quantize: %s", counts)
 
 
-def install_kitchen_shells_names(model, names: list[str]) -> int:
-    """キャッシュ再ロード用: 指定 Linear 群を meta の CKW4A8Linear 空シェルへ差し替える。"""
+def install_kitchen_shells_names(model, names: list[str], spec=None) -> int:
+    """キャッシュ再ロード用: 指定 Linear 群を meta の空シェル(CKW4A8Linear / CKNVFP4Linear)へ差し替える。"""
     lookup = dict(model.named_modules())
     for name in names:
         module = lookup[name]
-        _set_module_by_path(model, name, CKW4A8Linear(
+        cls = _kitchen_cls_for(name, spec)
+        _set_module_by_path(model, name, cls(
             module.in_features, module.out_features, module.bias is not None))
     return len(names)
 
 
-def _quantize_kitchen(transformer, device) -> list[str]:
+def _quantize_kitchen(transformer, device, spec=None) -> list[str]:
     """ConvRot 対象と同じ 300 層を comfy-kitchen W4A8 の CKW4A8Linear へ置換する。
 
     `_quantize_plain` と同様に層単位で GPU 量子化する(CPU 上の bf16 40GB モデルに
@@ -483,16 +616,16 @@ def _quantize_kitchen(transformer, device) -> list[str]:
     (mark_convrot / _convrot_layers)は一切使わない(kitchen カーネルが回転を内包)。
     """
     names = transformer.convrot_layers()
-    quantize_kitchen_names(transformer, names, device)
+    quantize_kitchen_names(transformer, names, device, spec)
     return names
 
 
-def _install_kitchen_shells(transformer) -> int:
+def _install_kitchen_shells(transformer, spec=None) -> int:
     """キャッシュ再ロード用: meta 構築済みモデルの ConvRot 対象層を CKW4A8Linear の
     空シェル(meta、正しい shape)へ差し替える。続く `load_state_dict(assign=True)` が
     qdata/s_rel/s_channel/codebook(/bias)を実体化する。"""
     names = transformer.convrot_layers()
-    return install_kitchen_shells_names(transformer, names)
+    return install_kitchen_shells_names(transformer, names, spec)
 
 
 def _quantize_plain(transformer, config, device) -> list[str]:
@@ -542,7 +675,7 @@ def load_pruned_ref_fresh(snapshot: Path, device, group_size: int, quant: str = 
     if not spec.quantized:
         logger.info("pruned transformer_ref: quant=%s -> 量子化せず bf16 のまま GPU へ載せます", spec.name)
     elif spec.kitchen:
-        names = _quantize_kitchen(tr, device)
+        names = _quantize_kitchen(tr, device, spec)
         logger.info(
             "pruned kitchen W4A8 quantize done in %.1fs (quant=%s, layers=%d)",
             time.time() - t1, spec.name, len(names),
@@ -612,9 +745,18 @@ def load_pruned_ref_from_cache(
     with init_empty_weights():
         tr = cls.from_config(config)
     if spec.kitchen:
-        n_shell = _install_kitchen_shells(tr)
+        n_shell = _install_kitchen_shells(tr, spec)
         logger.info("kitchen W4A8 shells installed for cache reload: %d layers", n_shell)
-    sd = torch.load(str(cache_dir / spec.state_filename), map_location="cpu", weights_only=False)
+    state_path = cache_dir / spec.state_filename
+    alt = state_path.with_suffix(".safetensors")
+    if not state_path.exists() and alt.exists():
+        # 2026-12-06: 同じキャッシュが safetensors 形式で置かれている場合(他プロジェクトとのモデル共有で
+        # .pt から変換されたもの)も読む。kitchen 系は素の Tensor のみなので safetensors で往復できる。
+        from safetensors.torch import load_file
+
+        sd = load_file(str(alt), device="cpu")
+    else:
+        sd = torch.load(str(state_path), map_location="cpu", weights_only=False)
     tr.load_state_dict(sd, assign=True)
     tr = tr.to(device)
     n = mark_convrot(tr, mod, group_size) if spec.convrot else 0

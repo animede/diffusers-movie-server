@@ -1445,7 +1445,7 @@ if H3_BASE_PINNED and (H3_TRANSFORMER_QUANT != "ck-w4a8" or H3_LOWVRAM_GROUP):
 # ck-w4a8 pruned ref (~13GB) 専用 (int8wo pruned 20GB の pinned 常駐は未検証)。
 # ホスト RAM を ~13.6GiB pinned で常駐消費する。既定 0 = 従来どおり。
 H3_REF_PINNED = os.environ.get("H3_REF_PINNED", "0").strip() == "1"
-if H3_REF_PINNED and (not H3_PRUNED or H3_PRUNED_QUANT != "ck-w4a8" or H3_LOWVRAM_GROUP):
+if H3_REF_PINNED and (not H3_PRUNED or H3_PRUNED_QUANT not in ("ck-w4a8", "ck-nvfp4") or H3_LOWVRAM_GROUP):
     logger.warning(
         "H3_REF_PINNED=1 は H3_PRUNED=1 + H3_PRUNED_QUANT=ck-w4a8 (非 group) 専用です "
         "(pruned=%s, pruned_quant=%r, group=%s) -- 無効化して従来のロード経路を使います",
@@ -4993,7 +4993,8 @@ class MiniMaxH3Runner:
             from core import pruned as pruned_mod
 
             cache_dir = H3_TRANSFORMER_PREQUANT_DIR / "transformer_base_pruned_ck_w4a8"
-            if not (cache_dir / "pruned_ck_w4a8_state.pt").exists():
+            if not ((cache_dir / "pruned_ck_w4a8_state.pt").exists()
+                    or (cache_dir / "pruned_ck_w4a8_state.safetensors").exists()):
                 raise RuntimeError(
                     f"ck-w4a8 base のキャッシュがありません: {cache_dir}。"
                     "scripts/convert_kijai_w4a8.py で "
