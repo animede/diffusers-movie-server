@@ -2320,7 +2320,180 @@ if (H3_DECODE_STREAM or H3_DECODE_DEVICE) and H3_TE_STREAM:  # H3_TE_STREAM は�
 # 分離経路 (`_decode_ref2va_deferred`) だけが対象で、インライン decode には効かない。
 # 値は "light" (既定 repo) か、HF repo id / ローカルディレクトリ。再現 (同一 latent でも RGB は
 # 標準 VAE と一致しない: LICENSE は minimax-h3-community = H3 本体と同じ地域制限あり)。
+class _SolDecodeVAE:
+    """`H3_DECODE_VAE=sol` 用: Sol-H3-VAE を標準 VAE の decode 窓口(`.config` / `.decode(x, return_dict=False)`)
+    に見せる薄いアダプタ。`x` は deferred 経路が渡す非正規化潜在 (1,24,T,H,W)。内部で再正規化して
+    (1,T,24,H,W) に並べ替え、Sol の出力 (1,3,F,H,W) fp32 を fp16 で返す。"""
+
+    def __init__(self, vae_config, device):
+        import sys as _sys
+
+        from huggingface_hub import snapshot_download
+
+        repo = snapshot_download("Efficient-Large-Model/Sol-H3-VAE")
+        if f"{repo}/code" not in _sys.path:
+            _sys.path.insert(0, f"{repo}/code")
+        from sol_h3_vae import SolH3VAEDecoder
+
+        snap = snapshot_download(MODEL_ID, allow_patterns=["vae/config.json"])
+        self.config = vae_config
+        self._dec = SolH3VAEDecoder(f"{snap}/vae/config.json", f"{repo}/sol_h3_vae.safetensors",
+                                    engine=H3_SOL_ENGINE, device=device, max_engines=H3_SOL_MAX_ENGINES)
+        if H3_SOL_ENGINE == "fast":
+            # 形 (T,H,W) ごとの実行体。CUDA Graph は速度が変わらず(2026-12-06 実測)メモリを握るので既定 OFF。
+            # 保持数を超えたら古いものから捨てる(再構築 0.2〜0.8s、初回のみ JIT 込み ~2.5s)。
+            from sol_h3_vae.fast import NonCausalFast3
+
+            dec = self._dec
+
+            def _get(T, H, W):
+                key = (T, H, W)
+                if key in dec._engines:
+                    dec._engines.move_to_end(key)
+                    return dec._engines[key]
+                t0 = time.time()
+                while len(dec._engines) >= dec.max_engines:
+                    dec._engines.popitem(last=False)
+                    torch.cuda.synchronize(device)
+                    torch.cuda.empty_cache()
+                dec._engines[key] = NonCausalFast3(dec.model, T, H, W, cuda_graph=H3_SOL_CUDA_GRAPH)
+                logger.info("Sol fast engine built for (T,H,W)=%s in %.2fs (resident %d/%d)",
+                            key, time.time() - t0, len(dec._engines), dec.max_engines)
+                return dec._engines[key]
+
+            dec._get = _get
+        self._mean = torch.tensor(vae_config.latents_mean, device=device).view(1, -1, 1, 1, 1)
+        self._std = torch.tensor(vae_config.latents_std, device=device).view(1, -1, 1, 1, 1)
+        if H3_SOL_ENGINE == "fast" and H3_SOL_PREWARM:
+            # 未知の形の初回構築は JIT 込みで 30s 超になりうる(2026-12-06 実測 T=37 で 33.7s)。会話中に
+            # 踏まないよう、起動時に指定の形(T,H,W = 潜在の寸法)をダミー潜在で一度復号しておく。
+            for spec in H3_SOL_PREWARM.split(","):
+                try:
+                    T, H, W = (int(v) for v in spec.strip().lower().split("x"))
+                except ValueError:
+                    logger.warning("H3_SOL_PREWARM の形式が不正: %r(例 52x36x20)", spec)
+                    continue
+                t0 = time.time()
+                # 外側(起動時 preload)が inference_mode だと実行体の作業領域が inference tensor になり、後の
+                # decode(no_grad)での in-place 更新が落ちる。inference_mode(False) で明示的に通常モードへ戻す。
+                with torch.inference_mode(False), torch.no_grad():
+                    self._dec._get(T, H, W)  # 構築(JIT 込み)はここだけで行う
+                    self._dec.decode_rgb_uint8(torch.zeros(1, T, 24, H, W, device=device, dtype=torch.bfloat16))
+                torch.cuda.synchronize(device)
+                logger.info("Sol fast engine prewarmed (T,H,W)=(%d,%d,%d) in %.1fs", T, H, W, time.time() - t0)
+        self._device = device
+        self._ref_offloaded = False
+        if H3_SOL_ENGINE == "fast" and H3_SOL_REF_OFFLOAD and self._dec._engines:
+            # fast 実行体は構築時に重みを bf16 で自前コピーし(lw / _A / _whead_bf)、推論では本体の重みを読まない。
+            # 構築が済んだら fp32 本体(6.5GB)を CPU へ降ろし、本体が要る ref エンジン経路(_run)の時だけ戻す。
+            a0 = torch.cuda.memory_allocated(device)
+            self._dec.model.to("cpu")
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            self._ref_offloaded = True
+            logger.info("Sol: fp32 reference model offloaded to CPU after prewarm (GPU allocated %.2f -> %.2f GB)",
+                        a0 / 1e9, torch.cuda.memory_allocated(device) / 1e9)
+
+    @staticmethod
+    def _frames_of(nlat: int) -> int:
+        """潜在 nlat 個が何フレームになるか(1 ブロック = 5 潜在 = 17 フレーム、端数は 1+4(rest-1))。"""
+        full, rest = divmod(nlat, 5)
+        return 17 * full + (0 if rest == 0 else 1 + 4 * (rest - 1))
+
+    def _normalize(self, x):
+        """非正規化潜在 (1,24,T,H,W) → Sol 入力 (1,T,24,H,W)。H3_SOL_PAD_T>T なら末尾ブロックを複製して詰める
+        (実行体の形を固定して再構築を避ける)。戻り値: (z, 実フレーム数 or None)。"""
+        z = ((x.float() - self._mean) / self._std).permute(0, 2, 1, 3, 4).contiguous()
+        T = z.shape[1]
+        if H3_SOL_ENGINE == "fast" and H3_SOL_PAD_T and T > H3_SOL_PAD_T:
+            # 固定長より長いクリップ(長文で 7.29s 超)は新しい形の JIT(30s 超)を踏まないよう参照エンジンで復号する。
+            logger.info("Sol: T=%d > H3_SOL_PAD_T=%d -> ref engine for this clip", T, H3_SOL_PAD_T)
+            return z, -1
+        if H3_SOL_PAD_T > T:
+            full = (T // 5) * 5
+            last_block = z[:, full - 5:full] if full >= 5 else z[:, :T]
+            reps = -(-(H3_SOL_PAD_T - T) // last_block.shape[1])
+            pad = last_block.repeat(1, reps, 1, 1, 1)[:, : H3_SOL_PAD_T - T]
+            z = torch.cat([z, pad], dim=1).contiguous()
+            return z, self._frames_of(T)
+        return z, None
+
+    def to(self, device):
+        return self
+
+    def eval(self):
+        return self
+
+    def set_attention_backend(self, name):
+        return None
+
+    def _run(self, z):
+        if not self._ref_offloaded:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self._dec.model(z.float()).float()
+        # H3_SOL_REF_OFFLOAD: ref エンジン経路の間だけ本体を GPU へ戻す(+6.5GB、転送 1〜2s)。
+        t0 = time.time()
+        self._dec.model.to(self._device)
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = self._dec.model(z.float()).float()
+        finally:
+            self._dec.model.to("cpu")
+            torch.cuda.empty_cache()
+        logger.info("Sol: ref engine ran with on-demand GPU model (%.2fs incl. transfer)", time.time() - t0)
+        return out
+
+    def _engine_ready(self, z) -> bool:
+        """fast エンジンが「この形を構築済み」か。未構築の形は会話中に JIT(20〜30s、しかも autotune の CUDA Graph
+        capture が同時実行の denoise を落とす: 2026-12-06 実害)を踏むので、構築は H3_SOL_PREWARM だけに限り、
+        未構築の形は参照エンジンへ落とす。"""
+        if H3_SOL_ENGINE != "fast":
+            return True
+        _, T, _, H, W = z.shape
+        if (T, H, W) in self._dec._engines:
+            return True
+        logger.warning("Sol: shape (T,H,W)=(%d,%d,%d) is not prewarmed -> ref engine for this clip "
+                       "(add it to H3_SOL_PREWARM)", T, H, W)
+        return False
+
+    def decode(self, x, return_dict=False):
+        z, nf = self._normalize(x)
+        out = self._run(z) if (nf == -1 or not self._engine_ready(z)) else self._dec.decode(z)
+        if nf is not None and nf > 0:
+            out = out[:, :, :nf]
+        return (out.to(torch.float16),)
+
+    def decode_uint8(self, x) -> "np.ndarray":
+        """GPU 上で uint8 (F,H,W,3) まで作って CPU へ降ろす(H3_SOL_UINT8=1)。fp16 化・236MB 転送・
+        CPU 側の逆正規化/clamp/round を省く。丸めは Sol 側の revert→clamp→×255→round。"""
+        z, nf = self._normalize(x)
+        if nf == -1 or not self._engine_ready(z):
+            px = self._run(z)
+            u8 = self._dec.processor.revert_tensor(px).clamp_(0, 1).mul_(255).round_().to(torch.uint8)[0].permute(1, 2, 3, 0)
+        else:
+            u8 = self._dec.decode_rgb_uint8(z)
+            if nf is not None and nf > 0:
+                u8 = u8[:nf]
+        return u8.cpu().numpy()
+
+
 H3_DECODE_VAE = os.environ.get("H3_DECODE_VAE", "").strip()
+# H3_SOL_UINT8=1(既定 0): H3_DECODE_VAE=sol のとき、uint8 変換まで GPU 上で行う(_SolDecodeVAE.decode_uint8)。
+H3_SOL_UINT8 = os.environ.get("H3_SOL_UINT8", "0").strip() == "1"
+# H3_SOL_ENGINE=ref|fast(既定 ref)。fast は flash-attn-4(CuTe)+ quack-kernels + nvidia-cutlass-dsl が要る
+# (sm_120 で 352×640・175f 0.96s、ref 2.5s。2026-12-06)。H3_SOL_MAX_ENGINES: 形 (T,H,W) ごとの実行体の保持数
+# (1 つ 4〜8GB)。H3_SOL_CUDA_GRAPH=1 で CUDA Graph(速度不変・メモリ増、既定 0)。H3_SOL_PAD_T>0 で decode 入力の
+# 潜在 T をこの長さまで末尾ブロック複製で詰め、実行体の形を固定する(復号後に実フレームへ切り出し。denoise と
+# vocal_lock には触れない)。
+H3_SOL_ENGINE = os.environ.get("H3_SOL_ENGINE", "ref").strip().lower()
+H3_SOL_MAX_ENGINES = max(1, int(os.environ.get("H3_SOL_MAX_ENGINES", "2").strip() or "2"))
+H3_SOL_CUDA_GRAPH = os.environ.get("H3_SOL_CUDA_GRAPH", "0").strip() == "1"
+H3_SOL_PAD_T = int(os.environ.get("H3_SOL_PAD_T", "0").strip() or "0")
+# H3_SOL_PREWARM="52x36x20,52x32x18": 起動時に構築しておく形(潜在 T×H×W、カンマ区切り)。
+H3_SOL_PREWARM = os.environ.get("H3_SOL_PREWARM", "").strip()
+# H3_SOL_REF_OFFLOAD=1(既定 0): fast エンジンの prewarm 後に Sol の fp32 本体を CPU へ降ろす(-6.5GB)。
+# ref エンジン経路(PAD_T 超・未構築の形)の時だけ一時的に GPU へ戻す。32GB 機向け(2026-12-06)。
+H3_SOL_REF_OFFLOAD = os.environ.get("H3_SOL_REF_OFFLOAD", "0").strip() == "1"
 H3_DECODE_VAE_REPO = (
     "stdstu123/LynnReal-Onmi-light-vae" if H3_DECODE_VAE.lower() == "light" else H3_DECODE_VAE
 )
@@ -7480,7 +7653,14 @@ class MiniMaxH3Runner:
 
         dev = self._decode_target_device()
         t0 = time.time()
-        if H3_DECODE_VAE:
+        if H3_DECODE_VAE.lower() == "sol":
+            # Sol-H3-VAE (NVIDIA, 2026-12-06): 24 層・非因果の高速デコーダ。公式同等画質で、RTX 4000 SFF 級の
+            # GPU1 でも 352×640・175f を 7.3s(light 26 層は 15s)。`engine="ref"` は追加依存なし(FA4 不要)。
+            # 入力は正規化潜在 (1,T,24,H,W)、出力は標準 VAE と同じ ImageNet 正規化画素 (1,3,F,H,W) なので、
+            # deferred decode 経路には `.decode(x_denorm)` の形を合わせたアダプタで差し込む。
+            vae = _SolDecodeVAE(self._pipe.vae.config, dev)
+            logger.info("decode-only video VAE = Sol-H3-VAE (engine=ref) loaded in %.2fs", time.time() - t0)
+        elif H3_DECODE_VAE:
             # light VAE (probe)。標準 VAE と同じ手順 (fp32 ロード→fp16 キャスト) で作る。
             from diffusers import AutoencoderKLMiniMaxH3
 
@@ -7619,9 +7799,14 @@ class MiniMaxH3Runner:
                 mean = torch.tensor(vae.config.latents_mean, device=dev).view(1, -1, 1, 1, 1)
                 std = torch.tensor(vae.config.latents_std, device=dev).view(1, -1, 1, 1, 1)
                 x = lat_d * std + mean
-                with torch.autocast(device_type="cuda", dtype=torch.float16):
-                    video = vae.decode(x, return_dict=False)[0]
-                video = video.cpu()  # 同期。fp16 のまま CPU へ降ろして CPU 側で逆正規化 (既定経路と同じ)
+                sol_u8 = None
+                if H3_SOL_UINT8 and isinstance(vae, _SolDecodeVAE):
+                    sol_u8 = vae.decode_uint8(x)  # (F,H,W,3) uint8 numpy、GPU 上で変換済み
+                    video = None
+                else:
+                    with torch.autocast(device_type="cuda", dtype=torch.float16):
+                        video = vae.decode(x, return_dict=False)[0]
+                    video = video.cpu()  # 同期。fp16 のまま CPU へ降ろして CPU 側で逆正規化 (既定経路と同じ)
                 a_mean = torch.tensor(audio_vae.config.latents_mean, device=dev).view(1, -1, 1)
                 a_std = torch.tensor(audio_vae.config.latents_std, device=dev).view(1, -1, 1)
                 audio = audio_vae.decode(alat_d * a_std + a_mean, return_dict=False)[0]
@@ -7630,15 +7815,22 @@ class MiniMaxH3Runner:
                 sampling_rate = pipe.audio_sampling_rate
                 if separate:
                     info["decode_peak_vram_gb"] = round(torch.cuda.max_memory_allocated(dev) / 1e9, 2)
-            pixel_mean = torch.tensor(pipe.pixel_mean).view(1, -1, 1, 1, 1)
-            pixel_std = torch.tensor(pipe.pixel_std).view(1, -1, 1, 1, 1)
-            video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
-            videos = pipe.video_processor.postprocess_video(video, output_type="pt")
-            decode_time = time.time() - t_dec
-            video_tensor = videos[0] if isinstance(videos, list) else videos
-            t_u8 = time.time()
-            frames_uint8 = frames_to_uint8(video_tensor)
-            info["uint8_s"] = round(time.time() - t_u8, 3)
+            if sol_u8 is not None:
+                decode_time = time.time() - t_dec
+                frames_uint8 = sol_u8
+                videos = video_tensor = None
+                info["uint8_s"] = 0.0
+                info["sol_uint8_on_gpu"] = True
+            else:
+                pixel_mean = torch.tensor(pipe.pixel_mean).view(1, -1, 1, 1, 1)
+                pixel_std = torch.tensor(pipe.pixel_std).view(1, -1, 1, 1, 1)
+                video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
+                videos = pipe.video_processor.postprocess_video(video, output_type="pt")
+                decode_time = time.time() - t_dec
+                video_tensor = videos[0] if isinstance(videos, list) else videos
+                t_u8 = time.time()
+                frames_uint8 = frames_to_uint8(video_tensor)
+                info["uint8_s"] = round(time.time() - t_u8, 3)
             rms = float(np.sqrt(np.mean(audio_np**2)))
             peak = float(np.max(np.abs(audio_np)))
             peak_vram = peak_at_release
