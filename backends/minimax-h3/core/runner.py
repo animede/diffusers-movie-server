@@ -11443,6 +11443,49 @@ class MiniMaxH3Runner:
         return result
 
 
+_VIDEO_VF_TL = threading.local()
+
+
+def set_request_video_vf(vf: str | None) -> None:
+    """書き出し時の映像フィルタ(2026-12-07、`video_vf` フォーム。例 "hqdn3d=0:0:4:4")。指定時は PyAV ではなく
+    システムの ffmpeg に生のコマを流して、フィルタと x264 を 1 回の符号化で行う(PyAV は hqdn3d を持たない GPL フィルタ)。
+    r-n-v が受け取り後に掛けていた再符号化(0.16s)を省く。"""
+    _VIDEO_VF_TL.vf = vf
+
+
+def _mux_mp4_ffmpeg(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int, fps: int, mp4_path: Path,
+                    mute: bool, vf: str) -> None:
+    import subprocess
+    import tempfile
+    import wave
+
+    height, width = frames_uint8.shape[1], frames_uint8.shape[2]
+    crf = os.environ.get("H3_VIDEO_CRF", "").strip() or "23"
+    preset = os.environ.get("H3_VIDEO_X264_PRESET", "medium").strip() or "medium"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+           "-r", str(fps), "-i", "-"]
+    wav_path = None
+    try:
+        if not mute:
+            fd, wav_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            audio_i16 = np.clip(audio_np * 32767, -32768, 32767).astype(np.int16)  # (2, N)
+            with wave.open(wav_path, "wb") as w:
+                w.setnchannels(audio_i16.shape[0])
+                w.setsampwidth(2)
+                w.setframerate(sampling_rate)
+                w.writeframes(audio_i16.T.tobytes())
+            cmd += ["-i", wav_path, "-map", "0:v", "-map", "1:a", "-c:a", "aac"]
+        cmd += ["-vf", f"{vf},format=yuv420p", "-c:v", "libx264", "-crf", crf, "-preset", preset,
+                "-movflags", "+faststart", str(mp4_path)]
+        proc = subprocess.run(cmd, input=np.ascontiguousarray(frames_uint8).tobytes(), capture_output=True)
+        if proc.returncode:
+            raise RuntimeError(f"ffmpeg mux failed: {proc.stderr.decode()[-400:]}")
+    finally:
+        if wav_path:
+            os.unlink(wav_path)
+
+
 def _mux_mp4(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int, fps: int, mp4_path: Path,
              mute: bool = False):
     """デコード済みフレームと音声を mp4 に多重化する。
@@ -11456,6 +11499,10 @@ def _mux_mp4(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int,
     (プロンプト側で `overall_soundscape` に無音を指示する手もあるが、実測では
     audio_rms が 0 にはならず完全な無音は保証できない -- README 参照。)
     """
+    vf = getattr(_VIDEO_VF_TL, "vf", None)
+    if vf:
+        return _mux_mp4_ffmpeg(frames_uint8, audio_np, sampling_rate, fps, mp4_path, mute, vf)
+
     import av
 
     container = av.open(str(mp4_path), mode="w")
@@ -11463,6 +11510,11 @@ def _mux_mp4(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int,
     vstream.width = frames_uint8.shape[2]
     vstream.height = frames_uint8.shape[1]
     vstream.pix_fmt = "yuv420p"
+    # H3_VIDEO_CRF(2026-12-06、既定なし = libx264 既定の crf 23 / preset medium): 小さい画角を拡大表示する
+    # 会話用途ではブロックノイズが目立つため、画質寄りに指定できるようにする(GPU 時間は不変、CPU 圧縮とサイズ増)。
+    _crf = os.environ.get("H3_VIDEO_CRF", "").strip()
+    if _crf:
+        vstream.options = {"crf": _crf, "preset": os.environ.get("H3_VIDEO_X264_PRESET", "medium").strip() or "medium"}
 
     astream = None
     if not mute:
