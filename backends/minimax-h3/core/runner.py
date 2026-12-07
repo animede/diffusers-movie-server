@@ -3779,6 +3779,9 @@ def _register_minimax_h3_block_for_fbc() -> None:
 #       丸めが 1 回減るのでビット一致ではない)。
 _h3_lf = os.environ.get("H3_LORA_FUSE", "0").strip()
 H3_LORA_FUSE = int(_h3_lf) if _h3_lf in ("1", "2") else 0
+# H3_LORA_COMPILE_OOP=1(既定): H3_LORA_FUSE=2 + torch.compile のとき、LoRA の B 側を in-place でなく新しいテンソルへ出す
+# (in-place だとコンパイラが書き戻しのコピーを挿入する。15.46)。0 で従来どおり in-place。
+H3_LORA_COMPILE_OOP = os.environ.get("H3_LORA_COMPILE_OOP", "1").strip() == "1"
 # H3_BLOCK_COMPILE=1 (2026-11-04 probe、既定 0): turbo LoRA を巻いたあと transformer_ref の 50 ブロックを
 # torch.compile する(core/pruned.py の compile_transformer_blocks。attention 本体は graph break)。
 # H3_PRUNED_COMPILE=3 と同じ処理だが、ConvRot 系に限らず(int8wo でも)使える。
@@ -3840,6 +3843,12 @@ class _TurboLoRALinear(torch.nn.Module):
         t = torch.nn.functional.linear(x, self.lora_a)
         if H3_LORA_FUSE >= 2 and y.is_contiguous() and t.dtype == y.dtype == self.lora_b.dtype:
             n = y.shape[-1]
+            if H3_LORA_COMPILE_OOP and torch.compiler.is_compiling():
+                # torch.compile 下では y(dynamo 対象外の CK 線形層の出力 = コンパイル済みグラフへの入力)への in-place
+                # 加算が functionalize され「別に計算 → y へ書き戻し」になり、層ごと・評価ごとに出力全体のコピー
+                # (triton_poi_fused_copy__view、nsys で 6.3%)が出ていた。コンパイル中は新しいテンソルへ出す(15.46)。
+                return torch.addmm(y.view(-1, n), t.reshape(-1, t.shape[-1]), self.lora_b.t(),
+                                   alpha=self.scale).view(y.shape)
             y.view(-1, n).addmm_(t.reshape(-1, t.shape[-1]), self.lora_b.t(), alpha=self.scale)
             return y
         d = torch.nn.functional.linear(t, self.lora_b)
