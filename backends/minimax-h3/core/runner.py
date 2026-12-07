@@ -2479,6 +2479,180 @@ class _SolDecodeVAE:
         return u8.cpu().numpy()
 
 
+_FRAME0_TL = threading.local()
+# 先頭・末尾固定の符号化結果(CPU テンソル、数 MB)。キーは種別・キャンバス・画素の md5。古いものから捨てる。
+_PIN_LATENT_CACHE: "collections.OrderedDict" = __import__("collections").OrderedDict()
+
+
+def set_request_first_frame(image, last_image=None):
+    """ref2va の先頭フレーム固定(2026-12-07 実験、`first_frame` フォーム)。PIL 画像か None。
+    発話チャンクの先頭コマを指定画像(待機アンカー等)に固定し、fl2va のように端点の画素を引き継がせる。
+    仕組みは vocal_lock の音声行固定と同じ: 生成側の先頭潜在フレームの行を、指定画像を VAE で 1 コマ符号化した
+    潜在(fl2va のキーフレームと同じく t=0.999 まで加ノイズ)で置き換え、`num_condition_video_rows` を膨らませて
+    denoise 中は書き換えさせない。ref2va の transformer はこの使い方で学習していない(効くかは実測で判断)。"""
+    _FRAME0_TL.image = image
+    _FRAME0_TL.latents = None
+    _FRAME0_TL.orig = None
+    # 末尾コマ固定(`last_frame` フォーム): 末尾の潜在フレームは時間方向に 4 コマを圧縮した潜在なので、1 コマ符号化
+    # (空間エンコーダのみ)では分布が違う。指定画像の静止 22 コマ(17+5)を符号化した最後の潜在を使う。末尾の行は
+    # 生成行の最後にあり条件行(先頭に並ぶ前提)にできないので、行ごとの timestep を条件行と同じ水準(0.999)に書き換え、
+    # スケジューラの各 step の後に値を書き戻す(_LoopSchedulerStep のフック)。
+    _FRAME0_TL.last_image = last_image
+    _FRAME0_TL.last_latents = None
+    _FRAME0_TL.last_rows = None
+
+
+def _build_frame0_pin_latents(pipe, state) -> None:
+    """VAE が GPU にある窓(参照エンコード直後)で呼ぶ。指定画像をキャンバスへカバー切り出しして 1 コマ符号化。"""
+    image = getattr(_FRAME0_TL, "image", None)
+    last_image = getattr(_FRAME0_TL, "last_image", None)
+    _FRAME0_TL.latents = None
+    _FRAME0_TL.last_latents = None
+    if image is None and last_image is None:
+        return
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
+    from PIL import ImageOps
+
+    height, width = int(state.get("height")), int(state.get("width"))
+    vae = pipe.vae
+    dev = next(vae.parameters()).device
+
+    def _key(img, kind):
+        import hashlib
+
+        return (kind, width, height, hashlib.md5(img.tobytes()).hexdigest(), img.size)
+
+    def _pixels(img):
+        fitted = ImageOps.fit(img.convert("RGB"), (width, height), method=Image.LANCZOS)
+        return torch.from_numpy(np.asarray(fitted).copy()).permute(2, 0, 1)[None, :, None].to(dev)
+
+    with torch.no_grad():
+        if image is not None:
+            key = _key(image, "first")
+            if key not in _PIN_LATENT_CACHE:
+                _PIN_LATENT_CACHE[key] = encode_vae_condition(vae, _pixels(image), pipe.pixel_mean, pipe.pixel_std,
+                                                              pipe.keyframe_encode_seed)
+            _FRAME0_TL.latents = _PIN_LATENT_CACHE[key]
+            logger.info("first_frame pin: encoded %dx%d -> latents %s on %s", width, height,
+                        tuple(_FRAME0_TL.latents.shape), dev)
+        if last_image is not None:
+            key = _key(last_image, "last22")
+            hit = key in _PIN_LATENT_CACHE
+            if not hit:
+                static = _pixels(last_image).repeat(1, 1, 22, 1, 1)
+                _PIN_LATENT_CACHE[key] = encode_vae_condition(vae, static, pipe.pixel_mean, pipe.pixel_std,
+                                                              pipe.keyframe_encode_seed)
+            lat = _PIN_LATENT_CACHE[key]
+            # H3_LAST_PIN_LATENTS: 末尾から何個の潜在を固定するか(1 = 末尾 4 コマ、2 = 末尾ブロック 5 コマ)。
+            # 1 個だと VAE のブロック途中で生成部分とぶつかり、末尾 3〜5 コマに格子状の乱れと急変が出た(15.30)。
+            keep = max(1, int(os.environ.get("H3_LAST_PIN_LATENTS", "2")))
+            _FRAME0_TL.last_latents = lat[:, :, -keep:].contiguous()
+            logger.info("last_frame pin: static 22f latents %s (%s), using the last %d", tuple(lat.shape),
+                        "cache hit" if hit else "encoded", keep)
+    while len(_PIN_LATENT_CACHE) > 8:
+        _PIN_LATENT_CACHE.popitem(last=False)
+
+
+def _last_pin_needs_encode(state) -> bool:
+    """末尾固定の静止 22 コマ符号化がキャッシュに無いか(この符号化は VAE の時間方向処理で一時的に 7〜9.5GiB 要る)。"""
+    import hashlib
+
+    img = getattr(_FRAME0_TL, "last_image", None)
+    if img is None:
+        return False
+    key = ("last22", int(state.get("width")), int(state.get("height")), hashlib.md5(img.tobytes()).hexdigest(), img.size)
+    return key not in _PIN_LATENT_CACHE
+
+
+def _apply_frame0_pin(pipe, state) -> None:
+    """latents ステップの後・timesteps ステップの前(vocal_lock の膨張と同じ位置)で呼ぶ。"""
+    _FRAME0_TL.orig = None
+    lat = getattr(_FRAME0_TL, "latents", None)
+    if lat is None:
+        return
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import patchify_video_latents
+
+    latents = state.get("latents")
+    ncond = int(state.get("num_condition_video_rows"))
+    dev = latents.device
+    noise = torch.randn(lat.shape, generator=torch.Generator().manual_seed(20261207)).to(dev)
+    noised = pipe.scheduler.scale_noise(lat.to(dev), pipe.keyframe_noise_aug, noise)
+    rows = patchify_video_latents(noised, pipe.patch_size).to(latents.dtype)
+    per_frame = (int(state.get("latent_height")) // pipe.patch_size[1]) * (int(state.get("latent_width")) // pipe.patch_size[2])
+    if rows.shape[0] != per_frame or rows.shape[1] != latents.shape[1]:
+        logger.warning("first_frame pin: row shape %s does not match one latent frame (%d rows x %d) -- skipped",
+                       tuple(rows.shape), per_frame, latents.shape[1])
+        return
+    latents[ncond:ncond + per_frame] = rows
+    state.set("num_condition_video_rows", ncond + per_frame)
+    _FRAME0_TL.orig = ncond
+    logger.info("first_frame pin: num_condition_video_rows %d -> %d", ncond, ncond + per_frame)
+
+
+def _apply_last_pin(pipe, state) -> None:
+    """timesteps ステップの後で呼ぶ。末尾の潜在フレームの行を指定画像の潜在(t=0.999 まで加ノイズ)に置き換え、
+    行ごとの timestep 計画でもその行を条件行と同じ max(t, 0.999) にする。"""
+    _FRAME0_TL.last_rows = None
+    lat = getattr(_FRAME0_TL, "last_latents", None)
+    if lat is None:
+        return
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import patchify_video_latents
+
+    latents = state.get("latents")
+    dev = latents.device
+    noise = torch.randn(lat.shape, generator=torch.Generator().manual_seed(20261208)).to(dev)
+    rows = patchify_video_latents(pipe.scheduler.scale_noise(lat.to(dev), pipe.keyframe_noise_aug, noise),
+                                  pipe.patch_size).to(latents.dtype)
+    n = rows.shape[0]
+    per_frame = (int(state.get("latent_height")) // pipe.patch_size[1]) * (int(state.get("latent_width")) // pipe.patch_size[2])
+    if n % per_frame or rows.shape[1] != latents.shape[1]:
+        logger.warning("last_frame pin: row shape %s does not match one latent frame -- skipped", tuple(rows.shape))
+        return
+    latents[-n:] = rows
+    video_indices = state.get("video_indices")
+    tail = video_indices[-n:]
+    plan = list(state.get("row_timestep_plan"))
+    kna = float(pipe.keyframe_noise_aug)
+    for i, (t, (uniq, inv)) in enumerate(zip(state.get("timesteps"), plan)):
+        row_t = uniq[inv].clone()
+        row_t[tail.to(row_t.device)] = max(float(t), kna)
+        u, iv = torch.unique(row_t, sorted=True, return_inverse=True)
+        plan[i] = (u.to(uniq.device), iv.to(inv.device))
+    state.set("row_timestep_plan", plan)
+    _FRAME0_TL.last_rows = rows
+    logger.info("last_frame pin: last %d video rows pinned", n)
+
+
+def _install_last_pin_hook():
+    from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3LoopSchedulerStep
+
+    if getattr(MiniMaxH3LoopSchedulerStep, "_last_pin_hooked", False):
+        return
+    orig = MiniMaxH3LoopSchedulerStep.__call__
+
+    def __call__(self, components, block_state, i, t):
+        components, block_state = orig(self, components, block_state, i, t)
+        rows = getattr(_FRAME0_TL, "last_rows", None)
+        if rows is not None:
+            block_state.latents[-rows.shape[0]:] = rows
+        return components, block_state
+
+    MiniMaxH3LoopSchedulerStep.__call__ = __call__
+    MiniMaxH3LoopSchedulerStep._last_pin_hooked = True
+
+
+def _restore_frame0_pin(state) -> None:
+    orig = getattr(_FRAME0_TL, "orig", None)
+    if orig is not None:
+        state.set("num_condition_video_rows", orig)
+        _FRAME0_TL.orig = None
+    _FRAME0_TL.last_rows = None
+
+
+
+_install_last_pin_hook()
+
+
 H3_DECODE_VAE = os.environ.get("H3_DECODE_VAE", "").strip()
 # H3_SOL_UINT8=1(既定 0): H3_DECODE_VAE=sol のとき、uint8 変換まで GPU 上で行う(_SolDecodeVAE.decode_uint8)。
 H3_SOL_UINT8 = os.environ.get("H3_SOL_UINT8", "0").strip() == "1"
@@ -6145,6 +6319,26 @@ class MiniMaxH3Runner:
         )
         # フェーズ境界での中断チェック(loading_transformer)。
         interrupt_controller.check()
+
+    def _build_pins_with_room(self, pipe, state, progress) -> None:
+        """先頭・末尾固定の符号化。末尾固定の静止 22 コマ符号化がキャッシュに無いときは VAE の時間方向処理で一時的に
+        7〜9.5GiB 要り、transformer_ref 常駐のままだと 32GB 機(上限 30GB)で OOM になった(2026-12-07)。その場合だけ
+        transformer_ref を pinned へ退避(0.06s)して符号化し、復帰させる(~1s、端点画像ごとに 1 回)。"""
+        if (_last_pin_needs_encode(state) and self._transformer_ref_loaded and H3_REF_PINNED
+                and "ref" not in self._pin_disabled):
+            t0 = time.time()
+            with self._load_lock:
+                self._free_transformer_ref()
+            try:
+                _build_frame0_pin_latents(pipe, state)
+            finally:
+                # 符号化の作業領域(予約のまま残る)を返してから復帰させる(GPU 全体の一時ピーク 31.5 → 29.8GiB 相当を狙う)。
+                torch.cuda.empty_cache()
+                with self._load_lock:
+                    self._ensure_transformer_ref(progress)
+            logger.info("last_frame pin: encoded with transformer_ref parked (%.2fs incl. park/restore)", time.time() - t0)
+            return
+        _build_frame0_pin_latents(pipe, state)
 
     def _free_transformer_ref(self):
         if not self._transformer_ref_loaded:
@@ -10221,6 +10415,7 @@ class MiniMaxH3Runner:
                 self._free_text_encoder(force=True)
             self._vae_to_gpu()
             state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
             if vocal_lock_effective:
                 # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
                 # parks it back -- see `_build_vocal_lock_latents()`'s docstring.
@@ -10251,7 +10446,9 @@ class MiniMaxH3Runner:
                     vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
                         state, state.get("num_audio_latents"), pipe.audio_channels
                     )
+                _apply_frame0_pin(pipe, state)
                 _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
         elif H3_LOWVRAM:
             self._vae_to_gpu("encode")  # H3_VAE_SPLIT 時は encode 側だけ (それ以外は従来どおり全体)
             # Same `_execution_device` resolution trap as generate()'s own H3_LOWVRAM
@@ -10269,6 +10466,7 @@ class MiniMaxH3Runner:
             # the GPU-resident model `_execution_device` resolves to, and only then is
             # TE freed and transformer_ref loaded.
             state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
             if vocal_lock_effective:
                 # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
                 # parks it back -- see `_build_vocal_lock_latents()`'s docstring.
@@ -10293,7 +10491,9 @@ class MiniMaxH3Runner:
                 vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
                     state, state.get("num_audio_latents"), pipe.audio_channels
                 )
+            _apply_frame0_pin(pipe, state)
             _, state = timesteps_step(pipe, state)
+            _apply_last_pin(pipe, state)
 
             # TE 外部常駐 (`H3_TE_DEVICE`) のとき、この分岐の前提「layout 系ステップは
             # TE が GPU 常駐のうちに走るので `_execution_device` が正しく解決される」は
@@ -10328,6 +10528,7 @@ class MiniMaxH3Runner:
             self._vae_to_gpu()  # already has its own unconditional timing log
             _pt.mark("vae_to_gpu")
             state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
             _pt.mark("reference_encoder_step(vae_encode_condition_latents)")
             if vocal_lock_effective:
                 # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
@@ -10381,7 +10582,9 @@ class MiniMaxH3Runner:
                     vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
                         state, state.get("num_audio_latents"), pipe.audio_channels
                     )
+                _apply_frame0_pin(pipe, state)
                 _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
             _pt.mark("layout+condition_latents+latents+ref2va_latents+timesteps")
         else:
             # `none` mode: TE's job is done -- free it and bring in transformer_ref
@@ -10395,6 +10598,7 @@ class MiniMaxH3Runner:
                 self._free_text_encoder()
                 self._ensure_transformer_ref(progress)
             state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
             if vocal_lock_effective:
                 # `none` mode keeps `vae`/`audio_vae` permanently GPU-resident (see the
                 # branch comment above), so there is no "vae on GPU" window to miss here
@@ -10431,7 +10635,9 @@ class MiniMaxH3Runner:
                     vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
                         state, state.get("num_audio_latents"), pipe.audio_channels
                     )
+                _apply_frame0_pin(pipe, state)
                 _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
 
         # bnb-4bit mode (bf16 transformer_ref): force-free TE-nf4 (~21GB) before denoise,
         # unconditionally (unlike generate()'s hires-fix-only `force_free_te` -- a
@@ -10556,6 +10762,7 @@ class MiniMaxH3Runner:
         # `audio_rows.reshape(components.audio_channels, block_state.num_audio_latents, ...)`).
         if vocal_lock_effective and vocal_lock_latents is not None:
             _restore_vocal_lock_condition_rows(state, vocal_lock_original_num_condition_audio_rows)
+        _restore_frame0_pin(state)
         after_denoise_step = MiniMaxH3AfterDenoiseStep()
         _, state = after_denoise_step(pipe, state)
         _tl("after_denoise_step")

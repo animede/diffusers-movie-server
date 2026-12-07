@@ -8,6 +8,7 @@ diffusers-server (port 8601) とは完全に独立したワークスペース。
 起動: venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
 """
 import core.hubenv  # noqa: F401  huggingface_hub を import する前に Windows の symlink 設定を整える
+import io
 import logging
 import tempfile
 import threading
@@ -747,6 +748,8 @@ def api_ref2va(
     frames: int = Form(22),
     reference_image_short_edge: Optional[int] = Form(None),
     vocal_lock: Optional[bool] = Form(None),
+    first_frame: Optional[UploadFile] = File(None),
+    last_frame: Optional[UploadFile] = File(None),
 ):
     """ref2va: 画像最大9・動画最大3・音声最大3(計12参照)からの動画+音声生成。
 
@@ -816,6 +819,8 @@ def api_ref2va(
     # (construction happens before the try block below, so the temp files must outlive
     # that construction).
     tmp_paths: list[Path] = []
+    first_frame_bytes = first_frame.file.read() if first_frame is not None else None
+    last_frame_bytes = last_frame.file.read() if last_frame is not None else None
     built_references = []
     try:
         for upload in references:
@@ -866,6 +871,10 @@ def api_ref2va(
             _generation_lock.release()
 
         try:
+            # first_frame(2026-12-07 実験): 先頭コマを指定画像に固定(runner.set_request_first_frame 参照)。
+            runner_mod.set_request_first_frame(
+                Image.open(io.BytesIO(first_frame_bytes)) if first_frame_bytes else None,
+                Image.open(io.BytesIO(last_frame_bytes)) if last_frame_bytes else None)
             result = runner.generate_ref2va(
                 prompt=prompt.strip(),
                 references=built_references,
@@ -886,6 +895,7 @@ def api_ref2va(
                 vocal_lock=vocal_lock,
                 on_denoise_done=_release_gen_lock if runner.decode_overlap_active() else None,
             )
+            runner_mod.set_request_first_frame(None)
             result["job_id"] = job_id
             result["video_url"] = f"/outputs/{Path(result['mp4_path']).name}"
             if result.get("png_filename"):
