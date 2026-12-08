@@ -266,9 +266,23 @@ import core.h3_cudagraph as _h3_graph  # noqa: E402
 H3_DENOISE_CUDAGRAPH = os.environ.get("H3_DENOISE_CUDAGRAPH", "0").strip() == "1"
 
 
+# H3_MEM_PROBE=1(診断用、2026-12-07): GPU 全体の使用量(cudaMemGetInfo、他プロセス・画面表示を含む)から PyTorch の予約量を
+# 引いた「PyTorch の外」を gpu_mem_gb() と [TL] の印に添える。ライブラリの作業領域・カーネルの増え方を見るため(15.51)。
+H3_MEM_PROBE = os.environ.get("H3_MEM_PROBE", "0").strip() == "1"
+
+
+def _nontorch_gib() -> float:
+    free, total = torch.cuda.mem_get_info()
+    return round((total - free - torch.cuda.memory_reserved()) / 2**30, 3)
+
+
 def _tl(msg):
     if H3_TIMELINE:
-        logger.info("[TL] %s t=%.3f", msg, time.time() % 1000)
+        if H3_MEM_PROBE:
+            logger.info("[TL] %s t=%.3f nontorch=%.3fGiB reserved=%.2fGiB", msg, time.time() % 1000, _nontorch_gib(),
+                        torch.cuda.memory_reserved() / 2**30)
+        else:
+            logger.info("[TL] %s t=%.3f", msg, time.time() % 1000)
 
 
 class _PhaseTimer:
@@ -299,6 +313,8 @@ class _PhaseTimer:
         self._t0 = self._last = time.time()
 
     def mark(self, name: str) -> None:
+        if H3_MEM_PROBE:
+            _tl(f"phase {name}")
         if not H3_PHASE_TIMING:
             return
         torch.cuda.synchronize()
@@ -4671,6 +4687,7 @@ def gpu_mem_gb() -> dict:
         "allocated_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
         "reserved_gb": round(torch.cuda.memory_reserved() / 1e9, 2),
         "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
+        **({"nontorch_gib": _nontorch_gib()} if H3_MEM_PROBE else {}),
     }
 
 
@@ -10846,6 +10863,7 @@ class MiniMaxH3Runner:
             if H3_TIMELINE:
                 torch.cuda.synchronize(DEVICE)
             step_times.append(time.time() - ts)
+            _tl(f"denoise_step {i} done")  # H3_MEM_PROBE: 各ステップ後の PyTorch 外
             if instant["effective_cache"] == "fbc":
                 cache_skips[0] += self._fbc_last_step_was_skip_ref()
             if progress:
@@ -11059,8 +11077,10 @@ class MiniMaxH3Runner:
         job_stub = f"{ref_mode}_{int(t_start)}"
         mp4_path = self.output_dir / f"{job_stub}.mp4"
         _t_mux0 = time.time()
+        _tl("decode_done(before_mux)")
         _mux_mp4(frames_uint8, audio_np, sampling_rate, FPS, mp4_path, mute=mute)
         mux_time = time.time() - _t_mux0
+        _tl("mux_done")
 
         # 参照付き静止画モード: 中央フレームを PNG として書き出す (generate() の still と同じ)
         png_path = None
