@@ -611,6 +611,23 @@ H3_PRESETS["realtime-ref2va-lx4-32gb"] = Preset(
     vram_hint="ref2va 単独で peak ~29GB 見込み(5090 32GB)。fl2va 待機は使わないこと",
 )
 
+# 2026-12-07: 24GB 級向け(development-notes 15.48)。Sol は参照エンジンにし、本体(attention/FF を bf16、3.25GB)を
+# ピン留めして デコードの間だけ GPU へ転送、その間 transformer_ref は pinned へ退避。上限 22GB の模擬でピーク 18.7〜18.9GB、
+# GPU 全体 22.3GiB、PRO 6000 で 7.29s クリップの連続生成 0.85 倍(decode と次の denoise の重ね合わせは止まる)。
+H3_PRESETS["realtime-ref2va-lx4-24gb"] = Preset(
+    name="realtime-ref2va-lx4-24gb",
+    env={**H3_PRESETS["realtime-ref2va-lx4-32gb"].env,
+         "H3_SOL_ENGINE": "ref",
+         "H3_SOL_PREWARM": "",
+         "H3_SOL_PAD_T": "0",
+         "H3_SOL_REF_OFFLOAD": "1",
+         "H3_SOL_REF_BF16": "1",
+         "H3_SOL_DECODE_PARK": "1"},
+    description="realtime-ref2va-lx4-32gb の 24GB 級版: Sol 参照エンジン(本体 bf16 をピン留めして都度転送)+ デコード中は "
+                "transformer を退避。r-n-v は H3_STARTUP_LOWRES=0、待機は silent_ref2va(H3_IDLE_PIN=1)。",
+    vram_hint="ref2va 単独で peak ~19GB(GPU 全体 ~22.3GiB)。PRO 6000 で cadence 0.85 倍(352×640)",
+)
+
 H3 = BackendDef(
     name="h3",
     dir=REPO_ROOT / "backends" / "minimax-h3",
