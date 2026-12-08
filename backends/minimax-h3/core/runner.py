@@ -1282,7 +1282,12 @@ if H3_KEEP_REF2VA:
             "(int8) already keeps transformer_ref+TE resident by design, and 'group' keeps "
             "its transformer CPU-resident via a different design -- neither needs this flag."
         )
-    _keep_ref2va_need_gb = 17.5 + (21.6 if H3_PRUNED else 34.3) + 6.4
+    # 2026-12-07: 見積もりを今の構成に合わせる(15.52)。H3_TE_STREAM=1 では TE の LM 層は pinned ホストにあり常駐は ~1GB、
+    # pruned + comfy-kitchen 量子化(ck-w4a8 / ck-nvfp4)の transformer_ref は ~13GB。旧値(TE 17.5 / pruned bf16 21.6)のままだと
+    # 24GB 級(RTX PRO 4000 等)で実際には収まる構成も起動時に止めてしまう。
+    _keep_te_gb = 1.0 if os.environ.get("H3_TE_STREAM", "0").strip() == "1" else 17.5
+    _keep_tr_gb = (13.0 if os.environ.get("H3_PRUNED_QUANT", "").strip().startswith("ck-") else 21.6) if H3_PRUNED else 34.3
+    _keep_ref2va_need_gb = _keep_te_gb + _keep_tr_gb + 6.4
     _keep_ref2va_total_gb = None
     try:
         if torch.cuda.is_available():
@@ -1292,7 +1297,7 @@ if H3_KEEP_REF2VA:
     if _keep_ref2va_total_gb is not None and _keep_ref2va_need_gb > _keep_ref2va_total_gb * 0.98:
         raise RuntimeError(
             f"H3_KEEP_REF2VA=1 needs ~{_keep_ref2va_need_gb:.1f}GB resident+denoise "
-            f"(TE 17.5 + transformer_ref {'pruned 21.6' if H3_PRUNED else 'int8 34.3'} + "
+            f"(TE {_keep_te_gb} + transformer_ref {_keep_tr_gb} + "
             f"activations 6.4) but this GPU has {_keep_ref2va_total_gb:.1f}GB total. "
             "Use H3_PRUNED=1 or drop H3_KEEP_REF2VA."
         )
