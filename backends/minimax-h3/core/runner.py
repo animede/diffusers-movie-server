@@ -2385,6 +2385,12 @@ class _SolDecodeVAE:
                 logger.info("Sol fast engine prewarmed (T,H,W)=(%d,%d,%d) in %.1fs", T, H, W, time.time() - t0)
         self._device = device
         self._ref_offloaded = False
+        self._pinned = None
+        if H3_SOL_ENGINE == "ref" and H3_SOL_REF_OFFLOAD:
+            # 参照エンジン + 都度転送(2026-12-07、24GB 級向け、15.48): 本体(fp32 6.5GB)をピン留めのホストメモリに置き、
+            # デコードのときだけ GPU へ非同期転送する。戻しは参照の差し替えだけ(書き戻しなし)。
+            self._park_to_pinned()
+            logger.info("Sol: ref engine model parked in pinned host memory (decode transfers it on demand)")
         if H3_SOL_ENGINE == "fast" and H3_SOL_REF_OFFLOAD and self._dec._engines:
             # fast 実行体は構築時に重みを bf16 で自前コピーし(lw / _A / _whead_bf)、推論では本体の重みを読まない。
             # 構築が済んだら fp32 本体(6.5GB)を CPU へ降ろし、本体が要る ref エンジン経路(_run)の時だけ戻す。
@@ -2429,10 +2435,58 @@ class _SolDecodeVAE:
     def set_attention_backend(self, name):
         return None
 
+    def _park_to_pinned(self) -> None:
+        """本体の重み・バッファをピン留めのホストメモリへ(初回のみコピー、以後は参照の差し替えだけ)。"""
+        model = self._dec.model
+        if self._pinned is None:
+            # H3_SOL_REF_BF16=1: パラメータを bf16 で持つ(6.5 → 3.2GB)。参照エンジンは autocast bf16 で計算するので行列積は
+            # 同じ。バッファ(潜在の平均・標準偏差など、小さい)は fp32 のまま。
+            # 入力埋め込み・出力射影・正規化は autocast を切って fp32 で計算するので fp32 のまま。bf16 にするのは
+            # ブロック内の attention / FF の重み(容量の大半)だけ。
+            def _to_bf16(name: str, t: torch.Tensor) -> bool:
+                return H3_SOL_REF_BF16 and t.is_floating_point() and (".attn." in name or ".ff." in name)
+            self._pinned = {
+                name: (t.detach().to("cpu", torch.bfloat16) if _to_bf16(name, t) else t.detach().to("cpu")).pin_memory()
+                for name, t in list(model.named_parameters()) + list(model.named_buffers())}
+        for name, t in list(model.named_parameters()) + list(model.named_buffers()):
+            t.data = self._pinned[name]
+        torch.cuda.empty_cache()
+        self._ref_offloaded = True
+
     def _run(self, z):
         if not self._ref_offloaded:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 return self._dec.model(z.float()).float()
+        if self._pinned is not None:
+            # ピン留めから非同期転送 → 復号 → 参照をピン留め側へ戻す(GPU→CPU の書き戻しなし)。
+            t0 = time.time()
+            model = self._dec.model
+            runner = getattr(self, "_runner", None)
+            parked = False
+            if H3_SOL_DECODE_PARK and runner is not None and runner._transformer_ref_loaded:
+                # 24GB 級: 参照エンジンの作業領域が transformer 常駐では収まらないので、デコードの間だけ退避する
+                # (pinned へのポインタ差し替え。復帰は ~0.4〜1s。decode と次の denoise の重ね合わせは止まる)。
+                with runner._load_lock:
+                    runner._free_transformer_ref()
+                parked = True
+            t_park = time.time()
+            for name, t in list(model.named_parameters()) + list(model.named_buffers()):
+                t.data = self._pinned[name].to(self._device, non_blocking=True)
+            t1 = time.time()
+            try:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out = model(z.float()).float()
+            finally:
+                for name, t in list(model.named_parameters()) + list(model.named_buffers()):
+                    t.data = self._pinned[name]
+                torch.cuda.empty_cache()
+            t2 = time.time()
+            if parked:
+                with runner._load_lock:
+                    runner._ensure_transformer_ref(None)
+            logger.info("Sol: ref engine with pinned on-demand model (%.2fs: park %.2f / transfer issue %.2f / decode %.2f / restore %.2f)",
+                        time.time() - t0, t_park - t0, t1 - t_park, t2 - t1, time.time() - t2)
+            return out
         # H3_SOL_REF_OFFLOAD: ref エンジン経路の間だけ本体を GPU へ戻す(+6.5GB、転送 1〜2s)。
         t0 = time.time()
         self._dec.model.to(self._device)
@@ -2450,7 +2504,7 @@ class _SolDecodeVAE:
         capture が同時実行の denoise を落とす: 2026-12-06 実害)を踏むので、構築は H3_SOL_PREWARM だけに限り、
         未構築の形は参照エンジンへ落とす。"""
         if H3_SOL_ENGINE != "fast":
-            return True
+            return not self._ref_offloaded  # 都度転送のときは _run(転送つき)を通す
         _, T, _, H, W = z.shape
         if (T, H, W) in self._dec._engines:
             return True
@@ -2716,6 +2770,12 @@ H3_SOL_PREWARM = os.environ.get("H3_SOL_PREWARM", "").strip()
 # H3_SOL_REF_OFFLOAD=1(既定 0): fast エンジンの prewarm 後に Sol の fp32 本体を CPU へ降ろす(-6.5GB)。
 # ref エンジン経路(PAD_T 超・未構築の形)の時だけ一時的に GPU へ戻す。32GB 機向け(2026-12-06)。
 H3_SOL_REF_OFFLOAD = os.environ.get("H3_SOL_REF_OFFLOAD", "0").strip() == "1"
+# H3_SOL_REF_BF16=1(既定 0): 参照エンジン + 都度転送(H3_SOL_ENGINE=ref + H3_SOL_REF_OFFLOAD=1)で本体のパラメータを bf16 で
+# ピン留めする(転送・常駐とも半分。24GB 級向け、15.48)。
+H3_SOL_REF_BF16 = os.environ.get("H3_SOL_REF_BF16", "0").strip() == "1"
+# H3_SOL_DECODE_PARK=1(既定 0): 参照エンジン + 都度転送のデコード中だけ transformer_ref を pinned へ退避する(24GB 級向け、
+# 15.48)。decode と次の denoise の重ね合わせ(H3_DECODE_STREAM の利点)は止まる。
+H3_SOL_DECODE_PARK = os.environ.get("H3_SOL_DECODE_PARK", "0").strip() == "1"
 H3_DECODE_VAE_REPO = (
     "stdstu123/LynnReal-Onmi-light-vae" if H3_DECODE_VAE.lower() == "light" else H3_DECODE_VAE
 )
@@ -7965,7 +8025,7 @@ class MiniMaxH3Runner:
 
     def decode_overlap_active(self) -> bool:
         """denoise 完了時点で生成ロックを手放す (= 次リクエストと decode が重なる) か。"""
-        return H3_DECODE_STREAM and self.decode_deferred_active()
+        return H3_DECODE_STREAM and self.decode_deferred_active() and not H3_SOL_DECODE_PARK
 
     def _ensure_decode_vaes(self) -> None:
         """`H3_DECODE_DEVICE` が cuda:0 以外のとき、video/audio VAE の decode 専用コピーを
@@ -7988,6 +8048,7 @@ class MiniMaxH3Runner:
             # 入力は正規化潜在 (1,T,24,H,W)、出力は標準 VAE と同じ ImageNet 正規化画素 (1,3,F,H,W) なので、
             # deferred decode 経路には `.decode(x_denorm)` の形を合わせたアダプタで差し込む。
             vae = _SolDecodeVAE(self._pipe.vae.config, dev)
+            vae._runner = self  # H3_SOL_DECODE_PARK: デコード中に transformer_ref を退避するため
             logger.info("decode-only video VAE = Sol-H3-VAE (engine=ref) loaded in %.2fs", time.time() - t0)
         elif H3_DECODE_VAE:
             # light VAE (probe)。標準 VAE と同じ手順 (fp32 ロード→fp16 キャスト) で作る。
