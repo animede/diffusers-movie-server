@@ -633,7 +633,7 @@ def api_t2i_batch(
                 "mode": "t2i_batch", "num_scenes": len(cleaned),
                 "height": height, "width": width,
                 "num_frames": frames, "still_frames": frames, "duration_s": frames / FPS,
-                "num_inference_steps": num_inference_steps, "seed": seed,
+                "num_inference_steps": num_inference_steps, "num_evals": max(int(num_inference_steps) - 1, 1), "seed": seed,
                 "total_elapsed_s": round(total, 2),
                 "per_image_s": round(total / len(cleaned), 2),
                 "scenes": scenes,
@@ -1085,7 +1085,7 @@ def _run_ref_batch(
                     "still_frames": frames if still else None,
                     "duration_s": num_frames / FPS,
                     "seconds": seconds if not still else None,
-                    "num_inference_steps": num_inference_steps, "seed": seed,
+                    "num_inference_steps": num_inference_steps, "num_evals": max(int(num_inference_steps) - 1, 1), "seed": seed,
                     "total_elapsed_s": round(total, 2),
                     "per_image_s": round(total / len(cleaned), 2),
                     # 全場面で同じ値 (reference_image_short_edge はバッチ全体で固定) なので

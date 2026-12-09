@@ -9736,6 +9736,9 @@ class MiniMaxH3Runner:
             "num_frames": actual_num_frames,
             "duration_s": actual_num_frames / FPS,
             "num_inference_steps": num_inference_steps,
+            # 実際のモデル評価回数。MiniMaxH3Scheduler.set_timesteps() は目盛り N 個の終端 0 を評価しないので N-1 回
+            # (r-n-v 開発ノート 15.20、docs/h3-preset-guide-20261209.md §5)。各アプリの記録に残すために返す。
+            "num_evals": max(int(num_inference_steps) - 1, 1),
             "seed": seed,
             "denoise_time_s": round(denoise_time, 2),
             "decode_time_s": round(decode_time, 2),
@@ -10118,6 +10121,9 @@ class MiniMaxH3Runner:
             "still_frames": still_frames,
             "duration_s": still_frames / FPS,
             "num_inference_steps": num_inference_steps,
+            # 実際のモデル評価回数。MiniMaxH3Scheduler.set_timesteps() は目盛り N 個の終端 0 を評価しないので N-1 回
+            # (r-n-v 開発ノート 15.20、docs/h3-preset-guide-20261209.md §5)。各アプリの記録に残すために返す。
+            "num_evals": max(int(num_inference_steps) - 1, 1),
             "seed": seed,
             "encode_time_s": round(encode_time, 2),
             "denoise_time_s": round(denoise_time, 2),
@@ -11098,6 +11104,9 @@ class MiniMaxH3Runner:
             "num_frames": actual_num_frames,
             "duration_s": actual_num_frames / FPS,
             "num_inference_steps": num_inference_steps,
+            # 実際のモデル評価回数。MiniMaxH3Scheduler.set_timesteps() は目盛り N 個の終端 0 を評価しないので N-1 回
+            # (r-n-v 開発ノート 15.20、docs/h3-preset-guide-20261209.md §5)。各アプリの記録に残すために返す。
+            "num_evals": max(int(num_inference_steps) - 1, 1),
             "seed": seed,
             "denoise_time_s": round(denoise_time, 2),
             "decode_time_s": round(decode_time, 2),
@@ -11563,6 +11572,9 @@ class MiniMaxH3Runner:
             "duration_s": batch_num_frames / FPS,
             "seconds": seconds if not still else None,
             "num_inference_steps": num_inference_steps,
+            # 実際のモデル評価回数。MiniMaxH3Scheduler.set_timesteps() は目盛り N 個の終端 0 を評価しないので N-1 回
+            # (r-n-v 開発ノート 15.20、docs/h3-preset-guide-20261209.md §5)。各アプリの記録に残すために返す。
+            "num_evals": max(int(num_inference_steps) - 1, 1),
             "seed": seed,
             "encode_time_s": round(encode_time, 2),
             "denoise_time_s": round(denoise_time, 2),

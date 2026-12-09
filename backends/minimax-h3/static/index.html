@@ -758,6 +758,7 @@
         <div>
           <label data-i18n="label.steps">ステップ数</label>
           <input type="number" id="steps" value="30" min="4" max="60">
+          <div class="hint" id="steps-evals"></div>
         </div>
         <div>
           <label data-i18n="label.seed">seed (空欄でランダム)</label>
@@ -990,6 +991,7 @@ const I18N = {
     'label.customWidth': '幅 (px、256〜2048)',
     'label.customHeight': '高さ (px、256〜2048)',
     'label.steps': 'ステップ数',
+    'hint.stepsEvals': 'モデルの評価は {n} 回(N ステップ = 評価 N−1 回。8step LoRA を 4 ステップで回す既定は評価 3 回)',
     'label.seed': 'seed (空欄でランダム)',
     'label.upscale': '2x latentアップスケール(768²で生成→1536²で仕上げ。T2VAのみ)',
     'hint.upscaleCaution': '⚠ 直接その解像度で生成するほうが基本的に速く高品質です(実測: 写実系で細部 -25%、1.5〜1.7倍の時間)。VRAM が 3GB 足りないときの逃げ道と考えてください。使うなら turbo ON + ステップ 12 以上(それ未満は輪郭が二重化)。',
@@ -1195,6 +1197,7 @@ const I18N = {
     'label.customWidth': 'Width (px, 256–2048)',
     'label.customHeight': 'Height (px, 256–2048)',
     'label.steps': 'Steps',
+    'hint.stepsEvals': '{n} model evaluations (N steps = N−1 evaluations; the default 8-step LoRA at 4 steps runs 3)',
     'label.seed': 'Seed (blank for random)',
     'label.upscale': '2x latent upscale (generate at 768², finish at 1536². T2VA only)',
     'hint.upscaleCaution': '⚠ Generating at the target resolution directly is usually faster and sharper (measured: 25% less fine detail on photoreal content, 1.5-1.7x the time). Treat this as an escape hatch for when you are ~3GB short on VRAM. If you do use it, keep turbo on and set 12+ steps — fewer doubles moving contours.',
@@ -1337,6 +1340,7 @@ function t(key, vars) {
 function applyI18n() {
   document.documentElement.lang = lang;
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  if (typeof updateStepsEvals === 'function') updateStepsEvals();
   document.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
   document.querySelectorAll('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); });
@@ -1348,6 +1352,15 @@ const promptEl = document.getElementById('prompt');
 const resolutionEl = document.getElementById('resolution');
 const secondsEl = document.getElementById('seconds');
 const stepsEl = document.getElementById('steps');
+const stepsEvalsEl = document.getElementById('steps-evals');
+// 実際の評価回数(N-1)を表示する。応答の num_evals と同じ数え方(r-n-v 開発ノート 15.20)。
+function updateStepsEvals() {
+  if (!stepsEvalsEl) return;
+  const n = parseInt(stepsEl.value, 10);
+  stepsEvalsEl.textContent = isNaN(n) ? '' : t('hint.stepsEvals').replace('{n}', String(Math.max(n - 1, 1)));
+}
+stepsEl.addEventListener('input', updateStepsEvals);
+stepsEl.addEventListener('change', updateStepsEvals);
 const seedEl = document.getElementById('seed');
 const imageFileEl = document.getElementById('image-file');
 const lastImageFileEl = document.getElementById('last-image-file');
@@ -2083,9 +2096,9 @@ function syncStepsToTurbo() {
   if (TURBO_STEPS_DEFAULT === null) return;
   const turboDefault = String(TURBO_STEPS_DEFAULT);
   if (turboEnabledEl.checked) {
-    if (stepsEl.value === '' || stepsEl.value === NON_TURBO_STEPS_DEFAULT) stepsEl.value = turboDefault;
+    if (stepsEl.value === '' || stepsEl.value === NON_TURBO_STEPS_DEFAULT) stepsEl.value = turboDefault; updateStepsEvals();
   } else {
-    if (stepsEl.value === turboDefault) stepsEl.value = NON_TURBO_STEPS_DEFAULT;
+    if (stepsEl.value === turboDefault) stepsEl.value = NON_TURBO_STEPS_DEFAULT; updateStepsEvals();
   }
 }
 

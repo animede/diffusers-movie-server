@@ -232,6 +232,9 @@ kill -TERM <gateway PID> && ./run.sh   # 起動時に adopt_orphans() が走る
 
 ## プリセット表(想定VRAM は実測ベース)
 
+3 軸(VRAM の級 × 用途 × 画の性質)で選ぶ早見表と、step 数・LoRA の既定の根拠は `docs/h3-preset-guide-20261209.md`(非公開・ローカル)。
+`/api/v1/backends` はプリセットごとに `steps_default` / `lora_default` を返し、生成の応答には実際の評価回数 `num_evals`(= step − 1)が入る。
+
 ### h3(MiniMax-H3)
 
 | preset | env | 想定/実測 VRAM |

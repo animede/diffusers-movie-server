@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import re
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,6 +27,10 @@ class Preset:
     env: dict[str, str]
     description: str
     vram_hint: str  # 想定VRAM(実測ベースの目安)
+    # 推奨 step 数と LoRA(2026-12-09、docs/h3-preset-guide-20261209.md §5)。N step = モデル評価 N-1 回。
+    # /api/v1/backends で返し、各アプリが既定値の根拠として参照する。None は「プリセットとして推奨無し」。
+    steps_default: int | None = None
+    lora_default: str = ""
 
 
 @dataclass(frozen=True)
@@ -628,6 +633,21 @@ H3_PRESETS["realtime-ref2va-lx4-24gb"] = Preset(
     vram_hint="ref2va 単独で peak ~19GB(GPU 全体 ~22.3GiB)。PRO 6000 で cadence 0.85 倍(352×640)",
 )
 
+# 推奨 step 数と LoRA を H3 の全プリセットに付ける(2026-12-09 の実測、docs/h3-preset-guide-20261209.md §5)。
+# 既定は run.sh と同じ「ref2v 8step v1.0 を 4 step(評価 3 回)」。学習どおりの 9 step は 2 倍のコストで線がわずかに締まる程度。
+_H3_STEPS_LORA_DEFAULT = (4, "lightx2v ref2v 8step v1.0(turbo 時。評価 3 回。run.sh 既定)")
+_H3_STEPS_LORA = {
+    "96gb": (30, "なし(bf16 同一が要る対照実験用。turbo トグルで 8step v1.0・4 step)"),
+    "48gb-hyperflow": (8, "HyperFlow 8step(steps 8 固定、turbo と排他)"),
+    "realtime-ref2va-sol-48gb": (3, "なし(評価 2 回)"),
+    "realtime-ref2va-lx4-48gb": (3, "lightx2v ref2v 4step v1.0 ×0.8(評価 2 回。4step LoRA は 16:9 で参照の外側に背景を作ることがある)"),
+    "realtime-ref2va-lx4-32gb": (3, "同 lx4-48gb"),
+    "realtime-ref2va-lx4-24gb": (3, "同 lx4-48gb"),
+}
+for _name in list(H3_PRESETS):
+    _steps, _lora = _H3_STEPS_LORA.get(_name, _H3_STEPS_LORA_DEFAULT)
+    H3_PRESETS[_name] = dataclasses.replace(H3_PRESETS[_name], steps_default=_steps, lora_default=_lora)
+
 H3 = BackendDef(
     name="h3",
     dir=REPO_ROOT / "backends" / "minimax-h3",
@@ -1026,6 +1046,8 @@ def catalog() -> list[dict]:
                     "name": p.name,
                     "description": p.description,
                     "vram_hint": p.vram_hint,
+                    "steps_default": p.steps_default,
+                    "lora_default": p.lora_default,
                     "env": p.env,
                 }
                 for p in backend.presets.values()
