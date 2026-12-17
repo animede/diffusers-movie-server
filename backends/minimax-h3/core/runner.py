@@ -2797,6 +2797,8 @@ H3_SOL_REF_BF16 = os.environ.get("H3_SOL_REF_BF16", "0").strip() == "1"
 # H3_SOL_DECODE_PARK=1(既定 0): 参照エンジン + 都度転送のデコード中だけ transformer_ref を pinned へ退避する(24GB 級向け、
 # 15.48)。decode と次の denoise の重ね合わせ(H3_DECODE_STREAM の利点)は止まる。
 H3_SOL_DECODE_PARK = os.environ.get("H3_SOL_DECODE_PARK", "0").strip() == "1"
+# H3_SOL_BASE_DECODE=1(2026-12-08、既定 0): t2va / fl2va(generate())の映像デコードも Sol-H3-VAE で行う(15.53 プローブ)。
+H3_SOL_BASE_DECODE = os.environ.get("H3_SOL_BASE_DECODE", "0").strip() == "1"
 H3_DECODE_VAE_REPO = (
     "stdstu123/LynnReal-Onmi-light-vae" if H3_DECODE_VAE.lower() == "light" else H3_DECODE_VAE
 )
@@ -3913,6 +3915,8 @@ H3_LORA_COMPILE_OOP = os.environ.get("H3_LORA_COMPILE_OOP", "1").strip() == "1"
 # torch.compile する(core/pruned.py の compile_transformer_blocks。attention 本体は graph break)。
 # H3_PRUNED_COMPILE=3 と同じ処理だが、ConvRot 系に限らず(int8wo でも)使える。
 H3_BLOCK_COMPILE = os.environ.get("H3_BLOCK_COMPILE", "0").strip() == "1"
+# H3_BLOCK_COMPILE_BASE=1(2026-12-08、既定 0): 同じブロック compile を base transformer(t2va / fl2va)にも掛ける(15.53 プローブ)。
+H3_BLOCK_COMPILE_BASE = os.environ.get("H3_BLOCK_COMPILE_BASE", "0").strip() == "1"
 
 
 class _TurboLoRALinear(torch.nn.Module):
@@ -6683,7 +6687,7 @@ class MiniMaxH3Runner:
                 from core import pruned as pruned_mod
 
                 pruned_mod.compile_turbo_wrappers(transformer, _TurboLoRALinear)
-            if is_ref and (H3_PRUNED_COMPILE_LEVEL >= 3 or H3_BLOCK_COMPILE):
+            if (is_ref and (H3_PRUNED_COMPILE_LEVEL >= 3 or H3_BLOCK_COMPILE)) or (not is_ref and H3_BLOCK_COMPILE_BASE):
                 from core import pruned as pruned_mod
 
                 pruned_mod.compile_transformer_blocks(transformer)
@@ -8048,6 +8052,17 @@ class MiniMaxH3Runner:
     def decode_overlap_active(self) -> bool:
         """denoise 完了時点で生成ロックを手放す (= 次リクエストと decode が重なる) か。"""
         return H3_DECODE_STREAM and self.decode_deferred_active() and not H3_SOL_DECODE_PARK
+
+    def _ensure_decode_vaes_any(self) -> None:
+        """`_ensure_decode_vaes` の「deferred 経路が有効なとき」の条件を外した版(t2va / fl2va の Sol デコード用)。"""
+        if self._decode_vae is not None:
+            return
+        dev = self._decode_target_device()
+        t0 = time.time()
+        vae = _SolDecodeVAE(self._pipe.vae.config, dev)
+        vae._runner = self
+        self._decode_vae = vae
+        logger.info("decode-only video VAE = Sol-H3-VAE for base modes loaded in %.2fs", time.time() - t0)
 
     def _ensure_decode_vaes(self) -> None:
         """`H3_DECODE_DEVICE` が cuda:0 以外のとき、video/audio VAE の decode 専用コピーを
@@ -9664,8 +9679,20 @@ class MiniMaxH3Runner:
             # 復旧シナリオをサーバ再起動なしで検証できる)。通常運用では未設定。
             if os.environ.pop("H3_DEBUG_FAIL_DECODE", None) == "1":
                 raise RuntimeError("H3_DEBUG_FAIL_DECODE=1: intentional decode failure (one-shot, cleanup-path test)")
-            video_decode_step = _cpu_norm_video_decode_step()
-            _, state = video_decode_step(pipe, state)
+            sol_u8 = None
+            if H3_SOL_BASE_DECODE and H3_DECODE_VAE.lower() == "sol":
+                # 2026-12-08(15.53 プローブ): t2va / fl2va のデコードも Sol-H3-VAE で(ref2va の deferred 経路と同じ
+                # アダプタ。非正規化潜在を渡し、uint8 まで GPU 上で作る)。音声は従来どおり audio_vae。
+                self._ensure_decode_vaes_any()
+                sol = self._decode_vae
+                lat = state.get("latents")
+                mean = torch.tensor(sol.config.latents_mean, device=lat.device).view(1, -1, 1, 1, 1)
+                std = torch.tensor(sol.config.latents_std, device=lat.device).view(1, -1, 1, 1, 1)
+                sol_u8 = sol.decode_uint8(lat * std + mean)
+                state.set("videos", None)
+            else:
+                video_decode_step = _cpu_norm_video_decode_step()
+                _, state = video_decode_step(pipe, state)
             audio_decode_step = MiniMaxH3AudioDecodeStep()
             _, state = audio_decode_step(pipe, state)
             decode_time = time.time() - t_decode
@@ -9674,10 +9701,14 @@ class MiniMaxH3Runner:
             audio = state.get("audio")
             sampling_rate = state.get("sampling_rate")
 
-            video_tensor = videos[0] if isinstance(videos, list) else videos
-            # 全長ぶんの中間テンソルを GPU に積まないよう、フレームを小分けにして
-            # CPU の出力配列へ直接書き込む (frames_to_uint8 の docstring 参照)。
-            frames_uint8 = frames_to_uint8(video_tensor)
+            if sol_u8 is not None:
+                video_tensor = None
+                frames_uint8 = sol_u8
+            else:
+                video_tensor = videos[0] if isinstance(videos, list) else videos
+                # 全長ぶんの中間テンソルを GPU に積まないよう、フレームを小分けにして
+                # CPU の出力配列へ直接書き込む (frames_to_uint8 の docstring 参照)。
+                frames_uint8 = frames_to_uint8(video_tensor)
             audio_np = audio[0].float().cpu().numpy()
             rms = float(np.sqrt(np.mean(audio_np**2)))
             peak = float(np.max(np.abs(audio_np)))
