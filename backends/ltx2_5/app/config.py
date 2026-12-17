@@ -89,6 +89,13 @@ class Settings(BaseSettings):
     # 警告して無効)。32GB 級(RTX 5090)で全常駐を成立させるための削減。
     # Env: LTX25_TE_DIET
     ltx25_te_diet: bool = False
+    # LTX-2.5 の Gemma 4 トークナイザは add_special_tokens=True でも <bos> を付けない
+    # (Gemma 3 は付ける)。diffusers の LTX2 パイプラインはトークナイザ任せなので、
+    # LTX-2.5 のプロンプトは <bos> 無しでエンコードされている(本家 ltx-core は常に付ける、
+    # diffusers #15593)。1 にすると、プロンプト/負プロンプトの先頭に <bos> を足す
+    # (既に始まっていれば足さない)。リクエストの prompt_bos で個別に上書き可。
+    # 2026-12-17 時点は A/B 前のため既定 0(従来どおり)。Env: LTX25_PROMPT_BOS
+    ltx25_prompt_bos: bool = False
     # Gemma TE の窓付き層ストリーミング(app/testream.py): NF4言語モデル層
     # (~5.0GB)を pinned host に常駐させ、エンコード中だけ層単位でGPUへ流す
     # (先読み window=2、転送は計算に完全に隠れる)。実測: TE常駐 5.75->0.77GiB、

@@ -94,6 +94,8 @@ class GenerateRequest(BaseModel):
     audio_modality_scale: float | None = Field(default=None, ge=0.0, le=15.0)
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
     enhance_prompt: bool = False
+    # None = LTX25_PROMPT_BOS の既定に従う。True/False で個別に上書き(A/B 用)。
+    prompt_bos: bool | None = None
     conditions: list[ConditionInput] = Field(default_factory=list, max_length=8)
     retake_start: float | None = Field(default=None, ge=0.0)
     retake_end: float | None = Field(default=None, gt=0.0)

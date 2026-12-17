@@ -200,6 +200,7 @@ class LTXGenerator:
     def __init__(self, config: Settings):
         self.config = config
         self._pipe = None
+        self._prompt_bos = False
         self._upsample_pipe = None
         self._temporal_upsample_pipe = None
         self._diffusion_decode_pipe = None
@@ -450,6 +451,7 @@ class LTXGenerator:
                         f"(got {self.config.offload_mode!r})",
                         flush=True,
                     )
+            self._install_prompt_bos(pipe)
             self._pipe = pipe
             self._upsample_pipe = upsample_pipe
             self._temporal_upsample_pipe = temporal_upsample_pipe
@@ -728,8 +730,31 @@ class LTXGenerator:
         if n_cast:
             print(f"[ltx25] fp8 LoRA compat: cast {n_cast} lora_A/lora_B modules to bf16", flush=True)
 
+    def _install_prompt_bos(self, pipe) -> None:
+        """_get_gemma_prompt_embeds をラップし、self._prompt_bos が真ならプロンプト先頭に
+        <bos> を足す(LTX25_PROMPT_BOS / request.prompt_bos、config.py のコメント参照)。
+        全モード(t2av/i2v/flf2v/condition/…/ref2i)がこの 1 関数を通るのでここで一度だけ。"""
+        import types
+
+        original = pipe._get_gemma_prompt_embeds
+        bos = getattr(pipe.tokenizer, "bos_token", None) or "<bos>"
+        generator = self
+
+        def with_bos(self_pipe, prompt, *args, **kwargs):
+            if generator._prompt_bos:
+                items = [prompt] if isinstance(prompt, str) else list(prompt)
+                items = [p if p.lstrip().startswith(bos) else bos + p for p in items]
+                prompt = items[0] if isinstance(prompt, str) else items
+            return original(prompt, *args, **kwargs)
+
+        pipe._get_gemma_prompt_embeds = types.MethodType(with_bos, pipe)
+        self._prompt_bos = bool(self.config.ltx25_prompt_bos)
+        print(f"[ltx25] prompt <bos> prefix: default={'on' if self._prompt_bos else 'off'} (LTX25_PROMPT_BOS)", flush=True)
+
     def generate(self, request: GenerateRequest, target: Path, progress: Callable[[float], None]) -> dict[str, float]:
         pipe = self.load()
+        self._prompt_bos = bool(self.config.ltx25_prompt_bos) if request.prompt_bos is None else bool(request.prompt_bos)
+        print(f"[ltx25] prompt <bos> prefix for this job: {'on' if self._prompt_bos else 'off'}", flush=True)
         adapter_names = []
         lora_root = self.config.lora_dir.resolve()
         # LoRA を載せるジョブ(job loras / pixel upscale の IC-LoRA)は CUDA graph 不可:
